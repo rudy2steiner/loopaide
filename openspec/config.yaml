@@ -1,0 +1,29 @@
+schema: spec-driven
+
+context: |
+  Product: local supervisor — one main agent plus subagents. No IDE required.
+  Main agent (selected CLI kind): confirm goal, generate the loop, assign tasks, watch progress, emit continue prompts for subagents. Main MUST NOT implement coding tasks itself.
+  Subagents: one harness task = one orthogonal stream = one CLI session. Split across projects, FE/BE, code vs docs, independent pipeline stages, and cost/responsibility (assignee kind). Do not shard overlapping edits; Cursor/Codex may multi-agent internally.
+  Harness: loopaide CLI + local web; state in ~/.loopaide.
+  Stack: Java 21 Maven + Spring Boot 3.4 daemon (Web/SSE/WS, 127.0.0.1). picocli CLI talks the same HTTP API. Pty4J. Frontend: Vite + React + TypeScript + xterm.js in web/; Boot serves web/dist. Edit/diff in Cursor IDE (`cursor <cwd>`); agent CLI in loopaide 接手 terminal. No Spring Cloud/Data/Security in v1.
+  Do not use Cursor IDE Agent, Automations, SDK, or a hosted backend as the worker. Opening `cursor` to edit files is allowed.
+  Kick/resume/attach/observe MUST go through SubAgent; do not switch on kind in orchestrator.
+  Cursor: `agent`/`cursor-agent` (`-p --trust --workspace --output-format stream-json`, `--resume=<chatId>`). Observe JSON stream only; do not scan store.db.
+  Codex: `codex exec --json` / interactive resume. Observe JSON stream only; do not scan ~/.codex/sessions.
+  Do not implement application code until the user explicitly asks to apply.
+
+rules:
+  proposal:
+    - Write in Chinese
+    - Always include 非目标
+    - Keep main vs subagent roles explicit
+  design:
+    - Write in Chinese
+    - Main agent orchestrates; subagents execute; harness only stores, launches, observes
+    - Never bind a task to the main agent session
+  specs:
+    - Requirements in English SHALL/MUST form; scenarios may use Chinese WHEN/THEN
+  tasks:
+    - Write in Chinese
+    - Include plan/tick/continue as well as store, scan, web, launch
+    - Do not include implementation of application code as already done

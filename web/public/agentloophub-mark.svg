@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- Adapted from the inline mark used by https://www.agentloophub.com/ -->
+  <defs>
+    <filter id="logo-glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="1.6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <linearGradient id="logo-sweep-gradient" x1="32" y1="32" x2="52" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#58A6FF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#58A6FF" stop-opacity=".32"/>
+    </linearGradient>
+  </defs>
+  <style>
+    @keyframes logo-scan {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes logo-pulse {
+      0%, 100% { transform: scale(1); opacity: .92; }
+      50% { transform: scale(1.22); opacity: 1; }
+    }
+    #logo-sweep, #logo-active {
+      transform-box: view-box;
+      transform-origin: 32px 32px;
+      animation: logo-scan 2.8s linear infinite;
+    }
+    #logo-dot {
+      transform-box: view-box;
+      transform-origin: 32px 32px;
+      animation: logo-pulse 2.8s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #logo-sweep, #logo-active, #logo-dot { animation: none; }
+    }
+  </style>
+  <path id="logo-sweep" d="M32 32 L46.8 9.6 A27 27 0 0 1 56.6 22.4 Z" fill="url(#logo-sweep-gradient)"/>
+  <circle cx="32" cy="32" r="22" stroke="#9AA6B5" stroke-width="7" fill="none"/>
+  <g stroke="#9AA6B5" stroke-width="7" stroke-linecap="round" fill="none">
+    <path d="M53.52 27.43 A22 22 0 0 1 46.72 48.35"/>
+    <path d="M43.00 51.05 A22 22 0 0 1 21.00 51.05"/>
+    <path d="M17.28 48.35 A22 22 0 0 1 10.48 27.43"/>
+    <path d="M11.90 23.05 A22 22 0 0 1 29.70 10.12"/>
+  </g>
+  <path id="logo-active" d="M34.30 10.12 A22 22 0 0 1 52.10 23.05" stroke="#58A6FF" stroke-width="7" stroke-linecap="round" fill="none" filter="url(#logo-glow)"/>
+  <circle id="logo-dot" cx="32" cy="32" r="3.4" fill="#58A6FF" filter="url(#logo-glow)"/>
+</svg>

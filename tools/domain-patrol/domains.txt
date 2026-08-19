@@ -1,0 +1,13 @@
+# Format: one bare domain name per line, without a protocol prefix or path.
+openai.com
+google.com
+github.com
+stripe.com
+cloudflare.com
+sentry.io
+socket.io
+cal.com
+perplexity.ai
+character.ai
+scale.ai
+stability.ai

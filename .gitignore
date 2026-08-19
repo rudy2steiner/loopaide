@@ -1,0 +1,9 @@
+target/
+web/node_modules/
+web/dist/
+.idea/
+*.iml
+.loop/
+.loopaide/
+loopspec/
+.DS_Store

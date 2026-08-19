@@ -1,0 +1,16 @@
+server:
+  address: 127.0.0.1
+  port: ${PORT:8787}
+
+logging:
+  file:
+    name: ${LOOP_HOME:${user.home}/.loopaide}/daemon.log
+
+spring:
+  application:
+    name: loopaide
+  web:
+    resources:
+      static-locations:
+        - classpath:/static/
+        - file:web/dist/

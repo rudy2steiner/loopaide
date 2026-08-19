@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status --short | head -50)",
+      "Bash(npm run dev -- --host 127.0.0.1 --port 5177 > /tmp/vite-5177.log 2>&1 & echo $!)"
+    ]
+  }
+}

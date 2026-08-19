@@ -1,0 +1,19 @@
+---
+description: 涉及浏览器操作用 chrome-mcp，不要用 Cursor 内置浏览器
+alwaysApply: true
+---
+
+# 浏览器操作用 chrome-mcp
+
+页面点击、导航、填表、截图、读 DOM、看网络请求，一律走 **chrome-mcp**（MCP server `user-agent-chrome-mcp`）。
+
+不要用 Cursor 内置 `cursor-ide-browser` 去操作 loopaide Web（`127.0.0.1:8787`）或其它本机页面。
+
+推荐顺序：
+
+1. `chrome_tabs_create` 打开目标 URL（agent 标签组分页）
+2. `chrome_read_page` 拿可见元素和 ref
+3. `chrome_click_element` / `chrome_fill_or_select` / `chrome_keyboard` 操作
+4. 需要看布局时再 `chrome_screenshot` 或 `chrome_computer`
+
+loopaide Web 端到端（循环列表、总览、接手）走这条路径，不要为 UI 再引入 Playwright / Selenium。
