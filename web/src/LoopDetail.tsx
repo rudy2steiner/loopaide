@@ -30,6 +30,7 @@ import { WorkspaceView } from "./WorkspaceView";
 import { useResizableChat } from "./resizableChat";
 import { useLocalTerminal } from "./ShellTerminal";
 import { gitTabLabel } from "./workspacePane";
+import { workspaceRelPath } from "./workspaceFiles";
 
 const SPEC_FILES = ["goal.md", "spec.md", "design.md", "tasks.md"] as const;
 type SpecFile = (typeof SPEC_FILES)[number];
@@ -253,6 +254,7 @@ export function SpecWorkspace({
           <div className="ide-editor-stack">
             <WorkspaceView
               taskId={loop.tasks?.[0]?.id}
+              cwd={loop.workspace}
               path={wsPath}
               pane={pane}
               onPane={setPane}
@@ -278,7 +280,7 @@ export function SpecWorkspace({
             onNotice={onNotice}
             onTurnDone={() => void loadArtifacts()}
             onOpenPath={(p) => {
-              setWsPath(p);
+              setWsPath(workspaceRelPath(loop.workspace, p));
               setPane("files");
             }}
             changeFiles={changeFiles}
@@ -385,7 +387,7 @@ function RunWorkspace({
   }
 
   function openPath(path: string, line?: number) {
-    setWsPath(path);
+    setWsPath(workspaceRelPath(loop.workspace, path));
     setWsLine(line);
     setLeftTab("workspace");
     setPane("files");
@@ -464,6 +466,7 @@ function RunWorkspace({
           ) : (
             <WorkspaceView
               taskId={selected?.id || loop.tasks?.[0]?.id}
+              cwd={loop.workspace}
               path={wsPath}
               pane={pane}
               onPane={(next) => {

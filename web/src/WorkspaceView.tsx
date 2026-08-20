@@ -1,4 +1,5 @@
 import { DiffEditor, Editor, type OnMount } from "@monaco-editor/react";
+import "./monacoSetup";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   getChangeFile,
@@ -14,7 +15,7 @@ import { citeEditorToken, citeSurface } from "./cite";
 import { FileIcon } from "./FileIcon";
 import { gitLetter, splitChanges } from "./gitChanges";
 import { useResizableTree } from "./resizableTree";
-import { ancestorDirs, joinPath, parentDir, pickDefaultFile, treeMenuItems, validFileName, workspaceCopyPaths } from "./workspaceFiles";
+import { ancestorDirs, joinPath, parentDir, pickDefaultFile, treeMenuItems, validFileName, workspaceCopyPaths, workspaceRelPath } from "./workspaceFiles";
 import { showsGitDiff, type WorkspacePane } from "./workspacePane";
 
 const MAX_CHARS = 200_000;
@@ -148,8 +149,8 @@ export function WorkspaceView({
 
   useEffect(() => {
     if (git) return;
-    if (path) setCurrent(path);
-  }, [path, git]);
+    if (path) setCurrent(workspaceRelPath(cwd, path));
+  }, [path, git, cwd]);
 
   useEffect(() => {
     if (!git) setGitFile("");

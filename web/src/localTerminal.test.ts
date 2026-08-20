@@ -13,6 +13,12 @@ describe("local terminal helpers", () => {
     expect(shellPtyQuery("loop-1", "2")).toBe("loopId=loop-1&target=shell&termId=2");
   });
 
+  it("includes workspace cwd so a chat session can open a shell without a loop", () => {
+    expect(shellPtyQuery("cursor:c1728737-288c-4dd7-99c7-922b7e13eed7", "1", "", "/Users/xuandu/mywsp/loop")).toBe(
+      "loopId=cursor%3Ac1728737-288c-4dd7-99c7-922b7e13eed7&target=shell&termId=1&cwd=%2FUsers%2Fxuandu%2Fmywsp%2Floop",
+    );
+  });
+
   it("allocates the next unused terminal id", () => {
     expect(nextTermId([])).toBe("1");
     expect(nextTermId(["1"])).toBe("2");

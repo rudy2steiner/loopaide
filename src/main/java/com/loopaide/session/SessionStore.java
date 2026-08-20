@@ -9,6 +9,7 @@ import com.loopaide.store.StoreException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -31,6 +32,7 @@ public class SessionStore {
   private final ObjectMapper events;
   private final ObjectMapper indexMapper;
   private final ReentrantLock mutex = new ReentrantLock();
+  private boolean legacyAliasesMigrated;
 
   @Autowired
   public SessionStore(Store store) {
@@ -92,7 +94,7 @@ public class SessionStore {
               rec.cwd(),
               rec.createdAt(),
               now,
-              null,
+              localId,
               rec.title());
       all.set(at, bound);
       writeIndex(all);
@@ -262,7 +264,8 @@ public class SessionStore {
               rec.createdAt(),
               rec.lastAt(),
               snap.activity(),
-              rec.title() == null ? "" : rec.title()));
+              rec.title() == null ? "" : rec.title(),
+              rec.pending()));
     }
     return out;
   }
@@ -449,9 +452,10 @@ public class SessionStore {
     JsonNode root = indexMapper.readTree(file.toFile());
     List<SessionRecord> out = new ArrayList<>();
     for (JsonNode n : root.path("sessions")) {
+      String workerId = n.path("workerId").asText("");
       out.add(
           new SessionRecord(
-              n.path("workerId").asText(""),
+              workerId,
               n.path("kind").asText(""),
               n.path("cwd").asText(""),
               n.path("createdAt").asText(""),
@@ -459,7 +463,63 @@ public class SessionStore {
               blankToNull(n.path("pending").asText("")),
               blankToNull(n.path("title").asText(""))));
     }
+    if (!legacyAliasesMigrated) {
+      legacyAliasesMigrated = true;
+      boolean changed = false;
+      for (int i = 0; i < out.size(); i++) {
+        SessionRecord rec = out.get(i);
+        if (rec.pending() != null || rec.workerId().isBlank()) {
+          continue;
+        }
+        String localId = legacyLocalId(rec.workerId());
+        if (localId == null) {
+          continue;
+        }
+        out.set(
+            i,
+            new SessionRecord(
+                rec.workerId(),
+                rec.kind(),
+                rec.cwd(),
+                rec.createdAt(),
+                rec.lastAt(),
+                localId,
+                rec.title()));
+        changed = true;
+      }
+      if (changed) {
+        writeIndex(out);
+      }
+    }
     return out;
+  }
+
+  private String legacyLocalId(String workerId) throws IOException {
+    String nativeId = nativeIdOf(workerId);
+    if (nativeId.isBlank()) {
+      return null;
+    }
+    Path transcript = jsonl(nativeId);
+    if (!Files.isRegularFile(transcript)) {
+      return null;
+    }
+    try (BufferedReader reader = Files.newBufferedReader(transcript, StandardCharsets.UTF_8)) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        if (line.isBlank()) {
+          continue;
+        }
+        try {
+          String sessionId = events.readTree(line).path("sessionId").asText("").trim();
+          return !sessionId.isBlank() && !sessionId.equals(nativeId) && !unsafe(sessionId)
+              ? sessionId
+              : null;
+        } catch (Exception ignored) {
+          // Continue to the first valid persisted event.
+        }
+      }
+    }
+    return null;
   }
 
   private void writeIndex(List<SessionRecord> all) throws IOException {
@@ -488,19 +548,19 @@ public class SessionStore {
   }
 
   private Path jsonlFor(SessionRecord rec) {
-    String pending = rec.pending();
-    if (pending != null && !pending.isBlank()) {
-      return pendingJsonl(pending);
+    String nativeId = nativeId(rec);
+    if (!nativeId.isBlank()) {
+      return jsonl(nativeId);
     }
-    return jsonl(nativeId(rec));
+    return pendingJsonl(rec.pending());
   }
 
   private Path ndjsonFor(SessionRecord rec) {
-    String pending = rec.pending();
-    if (pending != null && !pending.isBlank()) {
-      return pendingNdjson(pending);
+    String nativeId = nativeId(rec);
+    if (!nativeId.isBlank()) {
+      return ndjson(nativeId);
     }
-    return ndjson(nativeId(rec));
+    return pendingNdjson(rec.pending());
   }
 
   private Path jsonlGuess(String ref) {
@@ -791,11 +851,11 @@ public class SessionStore {
     if (rec == null) {
       return "";
     }
-    if (rec.pending() != null && !rec.pending().isBlank()) {
-      return rec.pending();
-    }
     if (rec.workerId() != null && !rec.workerId().isBlank()) {
       return rec.workerId();
+    }
+    if (rec.pending() != null && !rec.pending().isBlank()) {
+      return rec.pending();
     }
     return nativeId(rec);
   }

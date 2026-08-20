@@ -1,5 +1,7 @@
 package com.loopaide.daemon;
 
+import com.loopaide.session.SessionRecord;
+import com.loopaide.session.SessionStore;
 import com.loopaide.store.FileStore;
 import com.loopaide.store.Store;
 import com.loopaide.workers.SubAgentRegistry;
@@ -91,6 +93,36 @@ class DaemonSupportTest {
     assertEquals("loop-1", at.loopId());
     assertEquals(null, at.taskId());
     assertEquals("shell:loop-1:2", at.workerId());
+    assertEquals(tmp.toAbsolutePath().normalize(), at.cwd());
+  }
+
+  @Test
+  void resolveShellUsesChatSessionWithoutLoop(@TempDir Path tmp) {
+    Store store = mock(Store.class);
+    String workerId = "cursor:c1728737-288c-4dd7-99c7-922b7e13eed7";
+    when(store.get(workerId)).thenReturn(java.util.Optional.empty());
+    when(store.currentId()).thenReturn(java.util.Optional.empty());
+    SessionStore sessions = mock(SessionStore.class);
+    when(sessions.findRecord(workerId))
+        .thenReturn(
+            java.util.Optional.of(
+                new SessionRecord(workerId, "cursor", tmp.toString(), "t0", "t1", null, "对话")));
+    PtyHub hub = new PtyHub(store, new SubAgentRegistry(), new ObjectMapper());
+    hub.setSessionStore(sessions);
+    PtyHub.AttachTarget at = hub.resolve(workerId, "shell", null, "1");
+    assertEquals(workerId, at.loopId());
+    assertEquals("shell:" + workerId + ":1", at.workerId());
+    assertEquals(tmp.toAbsolutePath().normalize(), at.cwd());
+  }
+
+  @Test
+  void resolveShellUsesExplicitCwdWhenNoLoopOrSession(@TempDir Path tmp) {
+    Store store = mock(Store.class);
+    when(store.get("cursor:missing")).thenReturn(java.util.Optional.empty());
+    when(store.currentId()).thenReturn(java.util.Optional.empty());
+    PtyHub hub = new PtyHub(store, new SubAgentRegistry(), new ObjectMapper());
+    PtyHub.AttachTarget at = hub.resolve("cursor:missing", "shell", null, "1", null, tmp.toString());
+    assertEquals("shell:cursor:missing:1", at.workerId());
     assertEquals(tmp.toAbsolutePath().normalize(), at.cwd());
   }
 

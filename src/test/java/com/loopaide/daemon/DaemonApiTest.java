@@ -58,6 +58,7 @@ class DaemonApiTest {
   @MockBean MainAgentRegistry mains;
   @MockBean PtyHub ptyHub;
   @MockBean CursorOpener opener;
+  @MockBean NativeDirectoryPicker directoryPicker;
   @MockBean LoopService loops;
   @MockBean StreamReader streamReader;
 
@@ -152,6 +153,21 @@ class DaemonApiTest {
         .andExpect(jsonPath("$.parent").isString())
         .andExpect(jsonPath("$.directories.length()").value(1))
         .andExpect(jsonPath("$.directories[0].name").value("alpha"));
+  }
+
+  @Test
+  void nativeDirectoryPickerUsesTheCurrentWorkspace() throws Exception {
+    when(directoryPicker.pick("/tmp/current"))
+        .thenReturn(new NativeDirectoryPicker.PickResult("/tmp/selected", false));
+
+    mvc.perform(
+            post("/api/directories/pick")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"path\":\"/tmp/current\"}"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.path").value("/tmp/selected"))
+        .andExpect(jsonPath("$.cancelled").value(false));
+    verify(directoryPicker).pick("/tmp/current");
   }
 
   @Test

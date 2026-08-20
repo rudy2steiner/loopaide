@@ -180,8 +180,16 @@ final class LogTranscript {
       copyText(node, row, "callId");
       copyText(node, row, "title");
       copyText(node, row, "activity");
+      copyText(node, row, "oldString");
+      copyText(node, row, "newString");
       if (node.path("totalLines").canConvertToInt()) {
         row.put("totalLines", node.path("totalLines").asInt());
+      }
+      if (node.path("startLine").canConvertToInt()) {
+        row.put("startLine", node.path("startLine").asInt());
+      }
+      if (node.path("endLine").canConvertToInt()) {
+        row.put("endLine", node.path("endLine").asInt());
       }
       if (node.path("skipped").asBoolean(false)) {
         row.put("skipped", true);
@@ -234,8 +242,9 @@ final class LogTranscript {
     if (display.complete() || "retry".equals(display.type())) {
       return null;
     }
+    boolean thinking = "thinking".equals(display.type());
     boolean assistant = "assistant".equals(display.type());
-    String role = assistant ? "assistant" : "tool";
+    String role = thinking ? "thinking" : assistant ? "assistant" : "tool";
     String text = display.text();
     if (text == null || text.isBlank()) {
       text = display.activity();

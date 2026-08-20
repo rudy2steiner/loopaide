@@ -72,3 +72,18 @@ export function workspaceCopyPaths(cwd: string, rel: string): { abs: string; rel
   if (!rel) return { abs: cwd, rel: "." };
   return { abs: cwd ? `${cwd}/${rel}` : rel, rel };
 }
+
+export function workspaceRelPath(cwd: string | null | undefined, path: string): string {
+  const raw = (path || "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  let next = raw.replace(/^file:\/\//, "");
+  const root = (cwd || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (next.startsWith("./")) next = next.slice(2);
+  if (!root) return next;
+  const rootLower = root.toLowerCase();
+  const nextLower = next.toLowerCase();
+  if (nextLower === rootLower) return "";
+  const prefix = `${rootLower}/`;
+  if (nextLower.startsWith(prefix)) return next.slice(root.length + 1);
+  return next;
+}

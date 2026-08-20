@@ -61,7 +61,7 @@ class SessionStoreTest {
 
     SessionRecord bound = store.bind(pending.pending(), "native-sess-1");
     assertEquals("cursor:native-sess-1", bound.workerId());
-    assertTrue(bound.pending() == null || bound.pending().isBlank());
+    assertEquals(pending.pending(), bound.pending());
     assertTrue(Files.notExists(pendingFile));
     Path sessionFile = tmp.resolve("sessions").resolve("native-sess-1.jsonl");
     assertTrue(Files.isRegularFile(sessionFile));
@@ -72,9 +72,50 @@ class SessionStoreTest {
     assertEquals("cursor:native-sess-1", row.path("workerId").asText());
     assertEquals("cursor", row.path("kind").asText());
     assertEquals(cwd.toString(), row.path("cwd").asText());
-    assertTrue(row.path("pending").isMissingNode() || row.path("pending").asText("").isBlank());
+    assertEquals(pending.pending(), row.path("pending").asText());
     assertFalse(row.path("createdAt").asText("").isBlank());
     assertFalse(row.path("lastAt").asText("").isBlank());
+  }
+
+  @Test
+  void boundSessionRemainsReadableByItsOriginalLocalIdAfterReload() {
+    SessionStore store = new SessionStore(tmp);
+    SessionRecord pending = store.create("cursor", tmp.toString());
+    String localId = pending.pending();
+    store.appendUser(localId, "deep-linked message");
+    store.bind(localId, "native-deep-link");
+
+    SessionStore reloaded = new SessionStore(tmp);
+    SessionRecord resolved = reloaded.find(localId);
+    SessionSnapshot snapshot = reloaded.get(localId);
+
+    assertNotNull(resolved);
+    assertEquals("cursor:native-deep-link", resolved.workerId());
+    assertEquals(localId, resolved.pending());
+    assertEquals(1, snapshot.events().size());
+    assertEquals("deep-linked message", snapshot.events().get(0).get("text"));
+  }
+
+  @Test
+  void reloadRecoversLegacyLocalIdFromTheMigratedTranscript() throws Exception {
+    SessionStore store = new SessionStore(tmp);
+    SessionRecord pending = store.create("qodercli", tmp.toString());
+    String localId = pending.pending();
+    store.appendUser(localId, "legacy deep link");
+    store.bind(localId, "legacy-native");
+
+    Path indexFile = tmp.resolve("sessions").resolve("index.json");
+    JsonNode index = mapper.readTree(indexFile.toFile());
+    ((com.fasterxml.jackson.databind.node.ObjectNode) index.path("sessions").get(0)).remove("pending");
+    mapper.writerWithDefaultPrettyPrinter().writeValue(indexFile.toFile(), index);
+
+    SessionStore reloaded = new SessionStore(tmp);
+    SessionRecord resolved = reloaded.find(localId);
+
+    assertNotNull(resolved);
+    assertEquals("qodercli:legacy-native", resolved.workerId());
+    assertEquals(localId, resolved.pending());
+    assertEquals("legacy deep link", reloaded.get(localId).events().get(0).get("text"));
   }
 
   @Test

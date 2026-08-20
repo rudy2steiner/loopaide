@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","session_id":"qoder-fixture-session","tools":["Read","Grep","Edit"]}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先读取入口文件"}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"qoder-call-1","name":"Read","input":{"file_path":"src/main.ts"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"qoder-call-1","content":"<sanitized file content>","tool_use_result":{"exitCode":0}}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"已读取入口文件，接下来检查测试。"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"qoder-call-2","name":"Grep","input":{"pattern":"ChatDisplayParser","path":"src"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"qoder-call-2","content":"src/main/java/com/loopaide/workers/ChatDisplayParser.java","tool_use_result":{"exitCode":0}}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"分析完成"}

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getLogs, getSkills, listWorkspace, sendChat, setSessionCwd, uploadInboxImage } from "./api";
+import { getLogs, getSessions, getSkills, listWorkspace, pickDirectory, sendChat, setSessionCwd, uploadInboxImage } from "./api";
 
 type FetchFn = typeof fetch;
 
@@ -75,6 +75,25 @@ describe("session chat API client", () => {
     expect(url).not.toContain("loopId=");
   });
 
+  it("keeps the local session alias returned by the session registry", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        sessions: [
+          {
+            workerId: "qodercli:native-session",
+            pending: "local-session",
+            kind: "qodercli",
+            cwd: "/tmp/project",
+          },
+        ],
+      }),
+    );
+
+    const result = await getSessions();
+
+    expect(result.sessions[0]?.pending).toBe("local-session");
+  });
+
   it("keeps loop log queries working", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ events: [] }));
     await getLogs({ loopId: "l1", target: "main" });
@@ -137,6 +156,17 @@ describe("session chat API client", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/sessions/cwd");
     expect(JSON.parse(String(init.body))).toEqual({ workerId: "cursor:s1", cwd: "/tmp/proj" });
     expect(row.cwd).toBe("/tmp/proj");
+  });
+
+  it("opens the native directory picker at the current workspace", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ path: "/tmp/proj", cancelled: false }));
+
+    const picked = await pickDirectory("/tmp/current");
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("/api/directories/pick");
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual({ path: "/tmp/current" });
+    expect(picked).toEqual({ path: "/tmp/proj", cancelled: false });
   });
 
   it("uploads inbox images as writeb64 under the workspace cwd", async () => {

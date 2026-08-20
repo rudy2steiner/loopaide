@@ -26,6 +26,8 @@ public final class WorkerTypes {
 
   public record AttachRequest(String nativeSessionId, Path cwd) {}
 
+  public record PersistentSessionRequest(Path cwd, String model) {}
+
   public record StreamEvent(
       String type,
       String nativeSessionId,

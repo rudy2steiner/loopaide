@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
-import PtyTerminal from "./PtyTerminal";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import {
   clampTermHeight,
   DEFAULT_TERM_HEIGHT,
@@ -9,7 +8,9 @@ import {
   shellPtyQuery,
 } from "./localTerminal";
 
-export function useLocalTerminal(loopId: string) {
+const PtyTerminal = lazy(() => import("./PtyTerminal"));
+
+export function useLocalTerminal(loopId: string, cwd = "") {
   const [open, setOpen] = useState(false);
   const [ids, setIds] = useState<string[]>([]);
   const [dirs, setDirs] = useState<Record<string, string>>({});
@@ -76,13 +77,13 @@ export function useLocalTerminal(loopId: string) {
   const paste = useCallback(
     (text: string) => {
       if (!text) return;
-      const target = resolveTermPasteTarget(loopId, ids, active, dirs);
+      const target = resolveTermPasteTarget(loopId, ids, active, dirs, cwd);
       setOpen(true);
       setIds(target.ids);
       setActive(target.active);
       pasteIntoTerm(target.key, text);
     },
-    [loopId, ids, active, dirs],
+    [loopId, cwd, ids, active, dirs],
   );
 
   function closeTab(id: string) {
@@ -161,7 +162,9 @@ export function useLocalTerminal(loopId: string) {
         <div className="local-term-body">
           {ids.map((id) => (
             <div key={id} className={`pty-slot${id === active ? " active" : ""}`}>
-              <PtyTerminal query={shellPtyQuery(loopId, id, dirs[id] || "")} chrome={false} />
+              <Suspense fallback={<div className="term-loading">正在加载终端…</div>}>
+                <PtyTerminal query={shellPtyQuery(loopId, id, dirs[id] || "", cwd)} chrome={false} />
+              </Suspense>
             </div>
           ))}
         </div>

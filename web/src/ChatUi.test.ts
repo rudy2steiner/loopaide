@@ -3,8 +3,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { agentLabel } from "./agentLabel";
 import { actingLine, groupActingSteps } from "./actingLine";
-import { appendItem, composerAction, enqueueMessage, formatAskAnswer, mergeLoadedItems, removeQueuedMessage, restoreExecutionRows, takeQueuedMessage, unansweredAskActivity } from "./chatItems";
+import { appendItem, composerAction, enqueueMessage, formatAskAnswer, mergeLoadedItems, removeQueuedMessage, restoreExecutionRows, takeQueuedMessage, unansweredAskActivity, type ChatItem } from "./chatItems";
 import {
   Bubble,
   ComposerImages,
@@ -14,14 +15,71 @@ import {
   chatLogQuery,
   chatSendFields,
   ExecutionView,
+  groupExecutionRows,
+  ThinkingStatus,
+  hasTurnContent,
   SessionChip,
   SessionCopiedHint,
   SkillPicker,
   SkillTextHighlight,
+  ThoughtView,
   ToolCardView,
+  shouldShowPendingAssistant,
 } from "./ChatUi";
 
 describe("chat message presentation", () => {
+  it("keeps the agent avatar visible while thinking before the first assistant text", () => {
+    expect(shouldShowPendingAssistant({ busy: true, pendingAssistant: false, hasAssistant: false })).toBe(true);
+    expect(shouldShowPendingAssistant({ busy: true, pendingAssistant: false, hasAssistant: true })).toBe(false);
+  });
+
+  it("groups tool events across empty streaming deltas", () => {
+    const rows = groupExecutionRows([
+      { role: "user", text: "继续" },
+      { role: "tool", tool: "glob", activity: "Explored 1 file" },
+      { role: "assistant", text: "" },
+      { role: "thinking", text: "" },
+      { role: "tool", tool: "read", path: "README.md" },
+      { role: "tool", tool: "read", path: "pom.xml" },
+      { role: "assistant", text: "最终回复" },
+    ]);
+    expect(rows).toHaveLength(3);
+    expect(rows[1].item.role).toBe("acting");
+    expect(rows[1].steps).toHaveLength(3);
+    expect(rows[2].item.role).toBe("assistant");
+  });
+
+  it("shows one agent avatar across execution, thinking, and reply in one turn", () => {
+    const rows = groupExecutionRows([
+      { role: "user", text: "检查代码" },
+      { role: "execution", type: "completed", text: "" },
+      { role: "tool", tool: "Read", path: "ChatUi.tsx" },
+      { role: "thinking", text: "已经找到问题" },
+      { role: "assistant", text: "修复方案如下" },
+    ]);
+
+    expect(rows.map((row) => row.showAvatar)).toEqual([false, true, false, false]);
+  });
+
+  it("shows assistant image labels, full date-time, and acting duration at the message start", () => {
+    const html = renderToStaticMarkup(
+      createElement(Bubble, {
+        role: "assistant",
+        text: "已处理",
+        images: [
+          { url: "blob:one", name: "one.png" },
+          { url: "blob:two", name: "two.png" },
+        ],
+        at: "2026-08-20T12:34:56.000Z",
+        actingMs: 3720,
+      }),
+    );
+    expect(html).toContain('class="assistant-avatar"');
+    expect(html.indexOf("[Image #1] [Image #2]")).toBeLessThan(html.indexOf("已处理"));
+    expect(html).toContain("2026-08-20");
+    expect(html).toContain("耗时 3.7s");
+  });
+
   it("keeps queued messages FIFO and supports cancellation", () => {
     const first = { id: "q1", text: "first", createdAt: 1 };
     const second = { id: "q2", text: "second", createdAt: 2 };
@@ -169,14 +227,20 @@ describe("chat message presentation", () => {
     );
 
     expect(html).toContain("<button");
-    expect(html).toContain("loopspec/loops/1/goal.md");
+    expect(html).toContain("goal.md");
+    expect(html).toContain('title="loopspec/loops/1/goal.md"');
     expect(html).not.toContain("已更新四件套");
   });
 
   it("splits acting events into a verb plus muted detail", () => {
     expect(actingLine({ tool: "read", path: "src/App.tsx", totalLines: 20 })).toEqual({
       verb: "Read",
-      detail: "src/App.tsx L1-20",
+      detail: "App.tsx L1-20",
+      mcp: false,
+    });
+    expect(actingLine({ tool: "read", path: "web/src/ChatUi.test.ts", startLine: 200, endLine: 230 })).toEqual({
+      verb: "Read",
+      detail: "ChatUi.test.ts L200-230",
       mcp: false,
     });
     expect(actingLine({ tool: "grep", text: "web/dist|static" })).toEqual({
@@ -185,8 +249,8 @@ describe("chat message presentation", () => {
       mcp: false,
     });
     expect(actingLine({ tool: "mcp", text: "Open loopaide web in Chrome" })).toEqual({
-      verb: "Open loopaide web in Chrome",
-      detail: "",
+      verb: "Use",
+      detail: "Open loopaide web in Chrome",
       mcp: true,
     });
     expect(actingLine({ tool: "askQuestion", text: "你希望可视化哪些内容？", activity: "等待用户回答：你希望可视化哪些内容？" })).toEqual({
@@ -194,42 +258,84 @@ describe("chat message presentation", () => {
       detail: "你希望可视化哪些内容？",
       mcp: false,
     });
+    expect(actingLine({ tool: "edit", type: "tool.started", path: "web/src/ChatUi.tsx" })).toEqual({
+      verb: "Editing",
+      detail: "ChatUi.tsx",
+      mcp: false,
+    });
+    expect(actingLine({ tool: "edit", type: "tool.completed", path: "web/src/ChatUi.tsx" })).toEqual({
+      verb: "Edited",
+      detail: "ChatUi.tsx",
+      mcp: false,
+    });
   });
 
-  it("folds consecutive same-kind acting events into one Cursor-style group", () => {
+  it("folds consecutive in-flight edits into one Editing group", () => {
     const groups = groupActingSteps([
-      { tool: "read", path: "web/src/ChatUi.tsx" },
-      { tool: "read", path: "web/src/actingLine.ts" },
-      { tool: "grep", path: "web/src/ChatUi.tsx", text: "acting" },
-      { tool: "glob", text: "web/src/*.ts" },
+      { tool: "edit", type: "tool.started", path: "web/src/ChatUi.tsx" },
+      { tool: "edit", type: "tool.started", path: "web/src/actingLine.ts" },
+    ]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({
+      verb: "Editing",
+      detail: "ChatUi.tsx, actingLine.ts",
+    });
+    expect(groups[0].items).toHaveLength(2);
+  });
+
+  it("marks a finished parallel edit group as Edited", () => {
+    const groups = groupActingSteps([
+      { tool: "edit", type: "tool.completed", path: "a.ts" },
+      { tool: "strreplace", type: "tool.completed", path: "b.ts" },
+    ]);
+    expect(groups[0]).toMatchObject({ verb: "Edited", detail: "a.ts, b.ts" });
+  });
+
+  it("keeps reads simple and folds consecutive searches into Explored", () => {
+    const groups = groupActingSteps([
+      { tool: "read", path: "web/src/ChatUi.test.ts", startLine: 176, endLine: 197 },
+      { tool: "grep", path: "web/src/ChatUi.tsx", text: "acting", totalLines: 8 },
+      { tool: "glob", text: "web/src/*.ts", totalLines: 2 },
       { tool: "write", path: "web/src/actingLine.ts" },
     ]);
 
     expect(groups).toHaveLength(3);
     expect(groups[0]).toMatchObject({
       verb: "Read",
-      detail: "ChatUi.tsx, actingLine.ts",
-      items: [{ path: "web/src/ChatUi.tsx" }, { path: "web/src/actingLine.ts" }],
+      detail: "ChatUi.test.ts L176-197",
+      items: [{ path: "web/src/ChatUi.test.ts" }],
     });
     expect(groups[1]).toMatchObject({
       verb: "Explored",
-      detail: "1 file, 1 search",
+      detail: "10 files, 1 search",
     });
     expect(groups[1].items).toHaveLength(2);
-    expect(groups[2]).toMatchObject({ verb: "Wrote", detail: "web/src/actingLine.ts" });
+    expect(groups[2]).toMatchObject({ verb: "Wrote", detail: "actingLine.ts" });
   });
 
-  it("summarizes many reads as a file count", () => {
+  it("collapses many consecutive reads to a file count", () => {
     const groups = groupActingSteps([
       { tool: "read", path: "a.ts" },
       { tool: "read", path: "b.ts" },
       { tool: "read", path: "c.ts" },
       { tool: "read", path: "d.ts" },
     ]);
-    expect(groups).toEqual([
-      expect.objectContaining({ verb: "Read", detail: "4 files", items: expect.any(Array) }),
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ verb: "Read", detail: "4 files" });
+  });
+
+  it("summarizes many greps as Explored files and searches", () => {
+    const groups = groupActingSteps([
+      { tool: "grep", text: "a", totalLines: 3 },
+      { tool: "grep", text: "b", totalLines: 2 },
+      { tool: "grep", text: "c", totalLines: 1 },
+      { tool: "grep", text: "d", totalLines: 4 },
+      { tool: "grep", text: "e", totalLines: 0 },
     ]);
-    expect(groups[0].items).toHaveLength(4);
+    expect(groups).toEqual([
+      expect.objectContaining({ verb: "Explored", detail: "10 files, 5 searches", items: expect.any(Array) }),
+    ]);
+    expect(groups[0].items).toHaveLength(5);
   });
 
   it("renders a Cursor-style AskQuestion card with options", () => {
@@ -380,9 +486,67 @@ describe("chat message presentation", () => {
     expect(read.indexOf("acting-icon")).toBeLessThan(read.indexOf("acting-text"));
     expect(mcp).toContain("acting-icon");
     expect(mcp).toContain("acting-paperclip");
+    expect(mcp).toContain("Use");
     expect(mcp).toContain("Open loopaide web in Chrome");
     expect(mcp.indexOf("acting-icon")).toBeLessThan(mcp.indexOf("acting-text"));
     expect(mcp.indexOf("acting-paperclip")).toBeLessThan(mcp.indexOf("acting-text"));
+  });
+
+  it("left-aligns acting detail buttons instead of pushing them right", () => {
+    const css = readFileSync(fileURLToPath(new URL("./index.css", import.meta.url)), "utf8");
+    const start = css.indexOf(".acting-text {");
+    const end = css.indexOf(".acting-group {");
+    const block = css.slice(start, end);
+    expect(block).toContain("justify-content: flex-start");
+    expect(block).toContain("text-align: left");
+    expect(block).not.toContain("flex-end");
+    expect(block).not.toContain("space-between");
+    expect(block).not.toContain("margin-left: auto");
+  });
+
+  it("keeps the acting group chevron beside the detail instead of the far right", () => {
+    const html = renderToStaticMarkup(
+      createElement(ExecutionView, {
+        event: { role: "execution", type: "done", startedAt: 1, finishedAt: 2 },
+        steps: [
+          { role: "tool", tool: "grep", text: "acting", totalLines: 8 },
+          { role: "tool", tool: "glob", text: "web/src/*.ts", totalLines: 2 },
+        ],
+      }),
+    );
+    const text = html.indexOf("acting-text");
+    const chevron = html.indexOf("execution-chevron");
+    const steps = html.indexOf("acting-group-steps");
+    expect(html).toContain("acting-group-summary");
+    expect(text).toBeGreaterThan(-1);
+    expect(chevron).toBeGreaterThan(text);
+    expect(steps).toBeGreaterThan(chevron);
+    expect(html.slice(text, steps)).toContain("execution-chevron");
+    expect(html.slice(text, steps)).toContain("acting-verb");
+
+    const css = readFileSync(fileURLToPath(new URL("./index.css", import.meta.url)), "utf8");
+    expect(css).not.toContain("grid-template-columns: 16px minmax(0, 1fr) 12px");
+  });
+
+  it("wraps folded acting counts so they can tick when the number changes", () => {
+    const html = renderToStaticMarkup(
+      createElement(ExecutionView, {
+        event: { role: "execution", type: "done", startedAt: 1, finishedAt: 2 },
+        steps: [
+          { role: "tool", tool: "grep", text: "a", totalLines: 3 },
+          { role: "tool", tool: "grep", text: "b", totalLines: 2 },
+          { role: "tool", tool: "grep", text: "c", totalLines: 1 },
+          { role: "tool", tool: "grep", text: "d", totalLines: 4 },
+          { role: "tool", tool: "grep", text: "e", totalLines: 0 },
+        ],
+      }),
+    );
+    expect(html.match(/class="acting-count"/g)?.length).toBe(2);
+    expect(html).toContain(">10</span>");
+    expect(html).toContain(">5</span>");
+    const css = readFileSync(fileURLToPath(new URL("./index.css", import.meta.url)), "utf8");
+    expect(css).toContain("@keyframes acting-count-bump");
+    expect(css).toContain("font-variant-numeric: tabular-nums");
   });
 
   it("keeps a message sent while history is loading", () => {
@@ -404,9 +568,53 @@ describe("chat message presentation", () => {
       },
       { role: "assistant", text: "请确认范围" },
     ];
-    const items = loaded.reduce((acc, item) => appendItem(acc, item), [] as { role: string; text?: string }[]);
+    const items = loaded.reduce((acc, item) => appendItem(acc, item as ChatItem), [] as ChatItem[]);
     expect(items.some((item) => item.tool === "askQuestion")).toBe(true);
     expect(unansweredAskActivity(items)).toContain("等待用户回答");
+  });
+
+  it("renders streamed thinking as CLI-style inline activity", () => {
+    const html = renderToStaticMarkup(
+      createElement(ThoughtView, { text: "用户希望优化 acting", live: true }),
+    );
+    expect(html).toContain("cli-thought");
+    expect(html).toContain("用户希望优化 acting");
+    expect(html).not.toContain("Thinking");
+    expect(html).not.toContain("Think");
+    expect(html).not.toContain("<details");
+    expect(html).not.toContain('class="msg assistant"');
+  });
+
+  it("keeps completed thinking as quiet inline text without a timer title", () => {
+    const html = renderToStaticMarkup(
+      createElement(ThoughtView, {
+        text: "step one",
+        live: false,
+        startedAt: Date.now() - 6200,
+        finishedAt: Date.now(),
+      }),
+    );
+    expect(html).toContain("step one");
+    expect(html).not.toContain("Think");
+    expect(html).not.toContain("6.2s");
+  });
+
+  it("appends thinking deltas onto one thought bubble", () => {
+    const first = appendItem([], { role: "thinking", id: "t1", text: "先看" });
+    const grown = appendItem(first, { role: "thinking", id: "t1", text: "代码" });
+    expect(grown).toEqual([{ role: "thinking", id: "t1", text: "先看代码" }]);
+  });
+
+  it("starts a new thinking block when a tool interrupts the stream", () => {
+    const beforeTool = appendItem([], { role: "thinking", id: "t1", text: "先定位" });
+    const withTool = appendItem(beforeTool, { role: "tool", callId: "c1", tool: "read", path: "ChatUi.tsx" });
+    const resumed = appendItem(withTool, { role: "thinking", id: "t1", text: "再分析" });
+
+    expect(resumed).toEqual([
+      { role: "thinking", id: "t1", text: "先定位" },
+      { role: "tool", callId: "c1", tool: "read", path: "ChatUi.tsx" },
+      { role: "thinking", id: "t1", text: "再分析" },
+    ]);
   });
 
   it("dedupes user, tool, and assistant events by id not by text", () => {
@@ -420,6 +628,59 @@ describe("chat message presentation", () => {
     expect(appendItem([tool], { ...tool, activity: "Reading a.py" })).toEqual([tool]);
     const live = [{ role: "assistant", id: "a1", text: "已写好" }];
     expect(appendItem(live, { role: "assistant", id: "a1", text: "已写好" })).toEqual(live);
+  });
+
+  it("upgrades an in-flight edit card from started to completed", () => {
+    const started = {
+      role: "tool" as const,
+      type: "tool.started",
+      callId: "c-edit",
+      tool: "edit",
+      path: "web/src/ChatUi.tsx",
+      oldString: "  landing?: boolean;\n  onNotice: (msg: string | null) => void;",
+      newString: "  landing?: boolean;\n  onDraftChange?: (text: string) => void;\n  onNotice: (msg: string | null) => void;",
+    };
+    const completed = { ...started, type: "tool.completed", id: "later" };
+    expect(appendItem([started], completed)).toEqual([{ ...started, ...completed }]);
+  });
+
+  it("updates a same-id tool call from started to completed in place", () => {
+    const started = {
+      role: "tool" as const,
+      id: "tool-event",
+      callId: "c-read",
+      type: "tool.started",
+      tool: "read",
+      path: "ChatUi.tsx",
+    };
+    const completed = { ...started, type: "tool.completed", durationMs: 42 };
+
+    expect(appendItem([started], completed)).toEqual([completed]);
+  });
+
+  it("shows Editing with a few lines above and below the change", () => {
+    const html = renderToStaticMarkup(
+      createElement(ToolCardView, {
+        event: {
+          role: "tool",
+          tool: "edit",
+          type: "tool.started",
+          path: "web/src/ChatUi.tsx",
+          oldString: "  landing?: boolean;\n  onNotice: (msg: string | null) => void;",
+          newString:
+            "  landing?: boolean;\n  onDraftChange?: (text: string) => void;\n  onNotice: (msg: string | null) => void;",
+        },
+        onOpenPath: () => undefined,
+      }),
+    );
+    expect(html).toContain("Editing");
+    expect(html).toContain("acting-verb-live");
+    expect(html).toContain("ChatUi.tsx");
+    expect(html).toContain("+1");
+    expect(html).toContain("landing?: boolean;");
+    expect(html).toContain("onDraftChange");
+    expect(html).toContain("onNotice");
+    expect(html).toContain("edit-hunk");
   });
 
   it("does not duplicate the same tool call from chat SSE and logs/stream", () => {
@@ -441,6 +702,32 @@ describe("chat message presentation", () => {
     const full = appendItem(grown, { role: "assistant", id: "a1", text: "Hi — on?" });
     expect(full).toEqual([{ role: "assistant", id: "a1", text: "Hi — on?" }]);
     expect(appendItem(full, { role: "assistant", id: "a1", text: "Hi" })).toEqual(full);
+  });
+
+  it("starts a new assistant message when a tool interrupts the stream", () => {
+    const beforeTool = appendItem([], { role: "assistant", id: "a1", text: "先说明" });
+    const withTool = appendItem(beforeTool, { role: "tool", callId: "c1", tool: "shell", text: "npm test" });
+    const resumed = appendItem(withTool, { role: "assistant", id: "a1", text: "先说明再总结" });
+
+    expect(resumed).toEqual([
+      { role: "assistant", id: "a1", text: "先说明" },
+      { role: "tool", callId: "c1", tool: "shell", text: "npm test" },
+      { role: "assistant", id: "a1", text: "再总结" },
+    ]);
+  });
+
+  it("does not glue two interrupted assistant turns with different ids", () => {
+    const cut = {
+      role: "assistant",
+      id: "a1",
+      text: "### 一、立刻该做的（止损）\n\n**2. DefaultLoopService 拆分** —— 建议拆成：",
+    };
+    const next = {
+      role: "assistant",
+      id: "a2",
+      text: "几个具体建议，按投入产出比排序：\n\n### 1. DefaultLoopService 太胖",
+    };
+    expect(appendItem([cut], next)).toEqual([cut, next]);
   });
 
   it("does not concatenate a replayed full assistant reply onto the live delta", () => {
@@ -510,50 +797,98 @@ describe("chat message presentation", () => {
     expect(restoreExecutionRows(history).filter((item) => item.role === "execution")).toHaveLength(2);
   });
 
-  it("renders a Cursor-style worked row with expandable file steps", () => {
+  it("renders a Cursor-style thought row with visible file steps", () => {
     const html = renderToStaticMarkup(
       createElement(ExecutionView, {
-        event: { role: "execution", type: "completed", text: "", startedAt: 1000, finishedAt: 13000 },
+        event: { role: "execution", type: "completed", text: "", startedAt: 1000, finishedAt: 7000 },
         steps: [{ role: "tool", tool: "Write", path: "goal.md", text: "Writing goal.md" }],
         onOpenPath: () => undefined,
       }),
     );
 
-    expect(html).toContain("<details");
-    expect(html).toContain("Worked for 12s");
+    expect(html).toContain("耗时 6s");
     expect(html).toContain("goal.md");
     expect(html).not.toContain("正在处理");
-    expect(html).toContain("execution-summary");
-    expect(html).not.toMatch(/<summary[^>]*class="[^"]*acting-row/);
     expect(html).toContain("acting-row");
-    expect(html).toMatch(/<svg class="execution-chevron"/);
-    expect(html).not.toContain("⌄");
-    expect(html).not.toMatch(/<details[^>]*\sopen/);
+    expect(html).not.toContain("<details class=\"execution-row\"");
   });
 
-  it("collapses consecutive acting steps under one fold inside Worked", () => {
+  it("shows parallel Editing files with a live verb sweep", () => {
     const html = renderToStaticMarkup(
       createElement(ExecutionView, {
-        event: { role: "execution", type: "completed", text: "", startedAt: 1000, finishedAt: 13000 },
+        event: { role: "execution", type: "pending", text: "", startedAt: 1000 },
         steps: [
-          { role: "tool", tool: "read", path: "web/src/ChatUi.tsx" },
-          { role: "tool", tool: "read", path: "web/src/actingLine.ts" },
-          { role: "tool", tool: "grep", path: "web/src/ChatUi.tsx", text: "acting" },
-          { role: "tool", tool: "glob", text: "web/src/*.ts" },
+          {
+            role: "tool",
+            tool: "edit",
+            type: "tool.started",
+            path: "web/src/ChatUi.tsx",
+            oldString: "a",
+            newString: "b",
+          },
+          {
+            role: "tool",
+            tool: "edit",
+            type: "tool.started",
+            path: "web/src/actingLine.ts",
+            oldString: "c",
+            newString: "d",
+          },
+        ],
+        onOpenPath: () => undefined,
+      }),
+    );
+    expect(html).toContain("Editing");
+    expect(html).toContain("acting-verb-live");
+    expect(html).toContain("ChatUi.tsx");
+    expect(html).toContain("actingLine.ts");
+    expect(html).toContain('class="acting-group"');
+  });
+
+  it("keeps reads visible and folds searches under Explored", () => {
+    const html = renderToStaticMarkup(
+      createElement(ExecutionView, {
+        event: { role: "execution", type: "completed", text: "", startedAt: 1000, finishedAt: 7000 },
+        steps: [
+          { role: "tool", tool: "read", path: "web/src/ChatUi.test.ts", startLine: 176, endLine: 197 },
+          { role: "tool", tool: "grep", path: "web/src/ChatUi.tsx", text: "acting", totalLines: 8 },
+          { role: "tool", tool: "glob", text: "web/src/*.ts", totalLines: 2 },
         ],
         onOpenPath: () => undefined,
       }),
     );
 
-    expect(html).toContain("acting-group");
+    expect(html).toContain("耗时 6s");
     expect(html).toContain("Read");
-    expect(html).toContain("ChatUi.tsx, actingLine.ts");
+    expect(html).toContain("ChatUi.test.ts L176-197");
+    expect(html).toContain("acting-group");
     expect(html).toContain("Explored");
-    expect(html).toContain("1 search");
-    expect(html).not.toMatch(/<details[^>]*class="acting-group"[^>]*\sopen/);
+    expect(html).toContain('class="acting-count"');
+    expect(html).toContain(">10</span>");
+    expect(html).toContain("files");
+    expect(html).toContain(">1</span>");
+    expect(html).toContain("search");
+    expect(html).toMatch(/<details[^>]*class="acting-group"/);
   });
 
-  it("keeps the worked-for row open while running", () => {
+  it("makes grouped acting file names openable", () => {
+    const html = renderToStaticMarkup(
+      createElement(ExecutionView, {
+        event: { role: "execution", type: "completed", text: "", startedAt: 1000, finishedAt: 13000 },
+        steps: [
+          { role: "tool", tool: "read", path: "/Users/xuandu/mywsp/loop/web/src/ChatUi.tsx" },
+          { role: "tool", tool: "read", path: "/Users/xuandu/mywsp/loop/web/src/actingLine.ts" },
+        ],
+        onOpenPath: () => undefined,
+      }),
+    );
+    expect(html).toContain('title="/Users/xuandu/mywsp/loop/web/src/ChatUi.tsx"');
+    expect(html).toContain('title="/Users/xuandu/mywsp/loop/web/src/actingLine.ts"');
+    expect(html).toMatch(/<button[^>]*class="linkish"[^>]*>ChatUi\.tsx<\/button>/);
+    expect(html).toContain("acting-group");
+  });
+
+  it("defers thinking text to ThinkingStatus while running with no steps yet", () => {
     const html = renderToStaticMarkup(
       createElement(ExecutionView, {
         event: { role: "execution", type: "pending", text: "", startedAt: 1000 },
@@ -561,10 +896,42 @@ describe("chat message presentation", () => {
       }),
     );
 
-    expect(html).toMatch(/<details class="execution-row" open/);
-    expect(html).toMatch(/<svg class="execution-chevron"/);
+    expect(html).not.toContain("Thinking");
     expect(html).toContain("execution-thinking");
     expect(html).not.toContain("⌄");
+  });
+
+  it("hasTurnContent ignores history from previous turns", () => {
+    const history = [
+      { role: "user", text: "第一句", at: "t" },
+      { role: "execution", type: "completed", text: "" },
+      { role: "assistant", text: "上一轮回复", at: "t2" },
+    ];
+    // 最后一条用户消息之后只有 execution 行（pending 不算内容）
+    expect(hasTurnContent([...history, { role: "user", text: "第二句", at: "t3" }, { role: "execution", type: "pending", text: "" }])).toBe(false);
+    // 当前轮出现 assistant 后返回 true
+    expect(hasTurnContent([...history, { role: "user", text: "第二句", at: "t3" }, { role: "assistant", text: "当前回复", at: "t4" }])).toBe(true);
+  });
+
+  it("limits live status detection to tool calls from the current turn", () => {
+    const history = [
+      { role: "user" as const, text: "第一句" },
+      { role: "tool" as const, tool: "read", path: "old.ts" },
+      { role: "assistant" as const, text: "上一轮回复" },
+      { role: "user" as const, text: "第二句" },
+      { role: "assistant" as const, text: "正在解释" },
+    ];
+
+    expect(hasTurnContent(history, ["tool"])).toBe(false);
+    expect(hasTurnContent([...history, { role: "tool", tool: "read", path: "new.ts" }], ["tool"])).toBe(true);
+  });
+
+  it("renders a ticking thinking status with elapsed seconds", () => {
+    const html = renderToStaticMarkup(createElement(ThinkingStatus, { startedAt: Date.now() - 3000 }));
+    expect(html).toContain("Thinking");
+    expect(html).toMatch(/Thinking · \d+s/);
+    expect(html).toContain("chat-thinking-status");
+    expect(html).toContain("chat-live-dot");
   });
 
   it("does not show preparing text after an execution completes", () => {
@@ -774,11 +1141,12 @@ describe("skill picker", () => {
 });
 
 describe("session ChatPanel", () => {
-  it("loads session history without subscribing to a second replay stream", () => {
+  it("loads session history and subscribes to a non-replay live tail", () => {
     const src = readFileSync(fileURLToPath(new URL("./ChatUi.tsx", import.meta.url)), "utf8");
     const panel = src.slice(src.indexOf("function ChatPanel("), src.indexOf("export function AgentLog"));
     expect(panel).toContain("if (sessionMode)");
     expect(panel).toContain("getLogs(query)");
+    expect(panel).toContain("openLogStream({ ...query, replay: false }");
   });
 
   it("loads and sends against workerId without loopId", () => {
@@ -811,7 +1179,7 @@ describe("session ChatPanel", () => {
       }),
     );
     expect(html).toContain('aria-label="Agent"');
-    expect(html).toContain("cursor");
+    expect(html).toContain(agentLabel("cursor"));
     expect(html).toContain("composer");
     expect(html).not.toContain("agent-status-list");
     expect(html).not.toContain("主对话");

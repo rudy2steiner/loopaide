@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from "react";
-import { getDirectories, type AgentInfo, type DirectorySnapshot, type SessionInfo } from "./api";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { getDirectories, pickDirectory, type AgentInfo, type DirectorySnapshot, type SessionInfo } from "./api";
 import { ChatPanel, type ChatHandle } from "./ChatUi";
+import { LANDING_PROMPTS, landingGreeting, showLandingIntro } from "./chatLanding";
 import { sessionStatusRows } from "./loopView";
 import { nativeSessionId } from "./sessionId";
 import { workspaceName, type SidebarSession } from "./Sidebar";
 import { useResizableChat } from "./resizableChat";
 import { useLocalTerminal } from "./ShellTerminal";
-import { WorkspaceView } from "./WorkspaceView";
 import { gitTabLabel } from "./workspacePane";
+import { workspaceRelPath } from "./workspaceFiles";
+
+const WorkspaceView = lazy(() =>
+  import("./WorkspaceView").then((module) => ({ default: module.WorkspaceView })),
+);
 
 export function sidebarSessions(sessions: SessionInfo[]): SidebarSession[] {
   return sessionStatusRows(
@@ -50,6 +55,9 @@ export function ChatPage({
   const [workspaceOpen, setWorkspaceOpen] = useState(Boolean(session?.workerId && (session?.cwd || cwd).trim()));
   const previousWorkerId = useRef(session?.workerId);
   const chatRef = useRef<ChatHandle>(null);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [workingSince, setWorkingSince] = useState<number | null>(null);
   const chatResize = useResizableChat();
   const workspace = (session?.cwd || cwd || "").trim();
   const hasWorkspace = Boolean(workspace);
@@ -60,11 +68,15 @@ export function ChatPage({
     if (previous && !session?.workerId) {
       setWorkspaceOpen(false);
     } else if (previous && session?.workerId && previous !== session.workerId) {
-      setWorkspaceOpen(Boolean(workspace));
+      // A new/switching session must not implicitly open the editor. Opening
+      // it here remounts the chat split during the first send and can make the
+      // just-submitted user message appear to disappear. The user can open it
+      // explicitly with the workspace handle/tab.
+      setWorkspaceOpen(false);
     }
     previousWorkerId.current = session?.workerId;
   }, [session?.workerId, workspace]);
-  const term = useLocalTerminal(session?.workerId || workspace || "chat");
+  const term = useLocalTerminal(session?.workerId || workspace || "chat", workspace);
 
   function citeIntoChat(token: string) {
     chatRef.current?.insertCite(token);
@@ -87,19 +99,28 @@ export function ChatPage({
         />
       }
       landing={!workspaceOpen}
+      onDraftChange={setDraft}
       onEnsureSession={onEnsureSession}
       onNotice={onNotice}
+      busy={busy}
+      onBusyChange={setBusy}
+      workingSince={workingSince}
+      onWorkingSinceChange={setWorkingSince}
       onOpenPath={(p) => {
-        setWsPath(p);
+        setWsPath(workspaceRelPath(workspace, p));
         setPane("files");
+        if (hasWorkspace) setWorkspaceOpen(true);
       }}
     />
   );
 
   if (!workspaceOpen) {
+    const intro = showLandingIntro({ workerId: session?.workerId, draft });
     return (
       <section className="page-ide chat-plain chat-landing landing-mist">
-        <div className="landing-page-title">{session?.title?.trim() || "新对话"}</div>
+        {session?.workerId ? (
+          <div className="landing-page-title">{session.title?.trim() || "新对话"}</div>
+        ) : null}
         {hasWorkspace && !workspaceOpen ? (
           <button
             type="button"
@@ -112,11 +133,24 @@ export function ChatPage({
           </button>
         ) : null}
         <div className="chat-plain-body">
-          {!session?.workerId ? (
-            <div className="chat-landing-intro" aria-hidden="true">
-              <span className="chat-landing-kicker">LOOP AIDE</span>
-              <h1>今天想一起做点什么？</h1>
-              <p>描述一个目标，选择工作区，让 agent 陪你把它完成。</p>
+          {intro ? (
+            <div className="chat-landing-intro">
+              <h1>{landingGreeting()}</h1>
+              <p>选一个工作区，或直接发第一句。</p>
+              <div className="chat-landing-prompts">
+                {LANDING_PROMPTS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="chat-landing-prompt"
+                    onClick={() => {
+                      chatRef.current?.setDraft(item.prompt);
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             </div>
           ) : null}
           {chat}
@@ -165,21 +199,23 @@ export function ChatPage({
             </button>
           </div>
           <div className="ide-editor-stack">
-            <WorkspaceView
-              cwd={workspace}
-              sessionId={nativeSessionId(session?.workerId) || undefined}
-              path={wsPath}
-              pane={pane}
-              onPane={setPane}
-              onPath={setWsPath}
-              onCite={citeIntoChat}
-              onCiteTerm={term.paste}
-              termOpen={term.open}
-              onFocusChat={() => chatRef.current?.focusInput()}
-              onCursor={(p) => setWsPath(p)}
-              below={term.panel}
-              onOpenTerminal={term.openAt}
-            />
+            <Suspense fallback={<div className="workspace-loading">正在加载工作区…</div>}>
+              <WorkspaceView
+                cwd={workspace}
+                sessionId={nativeSessionId(session?.workerId) || undefined}
+                path={wsPath}
+                pane={pane}
+                onPane={setPane}
+                onPath={setWsPath}
+                onCite={citeIntoChat}
+                onCiteTerm={term.paste}
+                termOpen={term.open}
+                onFocusChat={() => chatRef.current?.focusInput()}
+                onCursor={(p) => setWsPath(p)}
+                below={term.panel}
+                onOpenTerminal={term.openAt}
+              />
+            </Suspense>
           </div>
         </div>
         <aside className="ide-chat">
@@ -198,6 +234,7 @@ export function ChatPage({
 
 function WorkspaceChip({ cwd, onPick }: { cwd: string; onPick: (path: string) => void }) {
   const [open, setOpen] = useState(false);
+  const [picking, setPicking] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [dirs, setDirs] = useState<DirectorySnapshot | null>(null);
   const [pathInput, setPathInput] = useState("");
@@ -250,14 +287,39 @@ function WorkspaceChip({ cwd, onPick }: { cwd: string; onPick: (path: string) =>
     }
   }
 
+  async function chooseNative() {
+    if (picking) return;
+    setPicking(true);
+    setErr(null);
+    try {
+      const result = await pickDirectory(cwd);
+      if (!result.cancelled && result.path) {
+        onPick(result.path);
+        setOpen(false);
+      }
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "无法打开 Finder");
+      setOpen(true);
+    } finally {
+      setPicking(false);
+    }
+  }
+
   return (
     <div ref={rootRef} className="cwd-chip-wrap">
-      <button type="button" className="cwd-chip" title={cwd || "选择工作区后再打开文件树"} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className="cwd-chip"
+        title={cwd ? `当前工作区：${cwd}` : "在 Finder 中选择工作区"}
+        aria-label="在 Finder 中选择工作区"
+        disabled={picking}
+        onClick={() => void chooseNative()}
+      >
         <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
           <path strokeLinecap="round" strokeLinejoin="round" d="M3 7h6l2 2h10v10H3V7z" />
         </svg>
         {label}
-        <span className="cwd-chip-caret">▾</span>
+        <span className="cwd-chip-caret">{picking ? "…" : "↗"}</span>
       </button>
       {open ? (
         <div className="cwd-picker">

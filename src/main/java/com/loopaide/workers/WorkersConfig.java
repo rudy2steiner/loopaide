@@ -18,13 +18,16 @@ public final class WorkersConfig {
   public WorkersConfig(Store store, StreamReader streamReader) {
     CursorSubAgent cursor = new CursorSubAgent();
     CodexSubAgent codex = new CodexSubAgent();
+    QoderCliSubAgent qodercli = new QoderCliSubAgent();
     this.streamReader = streamReader;
     this.subAgents = new SubAgentRegistry();
     this.subAgents.register(cursor);
     this.subAgents.register(codex);
+    this.subAgents.register(qodercli);
     this.mainAgents = new MainAgentRegistry();
     this.mainAgents.register(new CliCursorMainAgent(cursor, streamReader, store));
     this.mainAgents.register(new CliCodexMainAgent(codex, streamReader, store));
+    this.mainAgents.register(new CliQoderMainAgent(qodercli, streamReader, store));
   }
 
   public SubAgentRegistry subAgents() {

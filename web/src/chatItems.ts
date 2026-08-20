@@ -84,28 +84,75 @@ export function appendItem(prev: ChatItem[], next: ChatItem): ChatItem[] {
     return base;
   }
   if (next.id) {
-    const idx = base.findIndex((item) => item.id === next.id);
+    let idx = -1;
+    for (let i = base.length - 1; i >= 0; i -= 1) {
+      if (base[i].id === next.id) {
+        idx = i;
+        break;
+      }
+    }
     if (idx >= 0) {
-      if (next.role === "assistant") {
+      if (next.role === "assistant" || next.role === "thinking") {
         const prevItem = base[idx];
+        if (idx !== base.length - 1) {
+          const priorText = base
+            .filter((item) => item.role === next.role && item.id === next.id)
+            .map((item) => item.text || "")
+            .join("");
+          const mergedText = mergeAssistantText(priorText, next.text);
+          if (mergedText === priorText) return base;
+          const text = mergedText.startsWith(priorText)
+            ? mergedText.slice(priorText.length)
+            : next.text;
+          return text ? [...base, { ...next, text }] : base;
+        }
         return [
           ...base.slice(0, idx),
           { ...prevItem, ...next, text: mergeAssistantText(prevItem.text, next.text) },
           ...base.slice(idx + 1),
         ];
       }
-      return base;
+      if (
+        next.role !== "tool"
+        || !next.callId
+        || (next.type || "") === (base[idx].type || "")
+      ) return base;
     }
   }
   if (next.role === "tool" && next.callId) {
-    const dup = base.some(
-      (item) => item.role === "tool" && item.callId === next.callId && (item.type || "") === (next.type || ""),
-    );
-    if (dup) return base;
+    const idx = base.findIndex((item) => item.role === "tool" && item.callId === next.callId);
+    if (idx >= 0) {
+      const prev = base[idx];
+      return [
+        ...base.slice(0, idx),
+        {
+          ...prev,
+          ...next,
+          oldString: next.oldString || prev.oldString,
+          newString: next.newString || prev.newString,
+          path: next.path || prev.path,
+          text: next.text || prev.text,
+          activity: next.activity || prev.activity,
+          startLine: next.startLine ?? prev.startLine,
+          endLine: next.endLine ?? prev.endLine,
+          totalLines: next.totalLines ?? prev.totalLines,
+          durationMs:
+            next.durationMs ??
+            (prev.durationMs ??
+              (prev.at && next.at
+                ? Math.max(0, Date.parse(next.at) - Date.parse(prev.at))
+                : undefined)),
+        },
+        ...base.slice(idx + 1),
+      ];
+    }
   }
-  if (next.role === "assistant" && base.length) {
+  if ((next.role === "assistant" || next.role === "thinking") && base.length) {
     const last = base[base.length - 1];
-    if (last.role === "assistant") {
+    if (last.role === next.role) {
+      if (next.id && last.id && next.id !== last.id) {
+        return [...base, next];
+      }
       const text = mergeAssistantText(last.text, next.text);
       if (text === (last.text || "")) return base;
       return [...base.slice(0, -1), { ...last, ...next, text, id: next.id || last.id }];

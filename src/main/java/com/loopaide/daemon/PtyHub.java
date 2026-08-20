@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pty4j.PtyProcess;
 import com.pty4j.PtyProcessBuilder;
 import com.pty4j.WinSize;
+import com.loopaide.session.SessionRecord;
+import com.loopaide.session.SessionStore;
 import com.loopaide.orchestrator.LoopService;
 import com.loopaide.store.Loop;
 import com.loopaide.store.Store;
@@ -44,6 +46,7 @@ public class PtyHub extends AbstractWebSocketHandler implements AutoCloseable {
   private final ObjectMapper mapper;
   private final Map<String, LivePty> byWorkerId = new ConcurrentHashMap<>();
   private LoopService loops;
+  private SessionStore sessions;
 
   public PtyHub(Store store, SubAgentRegistry subs, ObjectMapper mapper) {
     this.store = store;
@@ -54,6 +57,11 @@ public class PtyHub extends AbstractWebSocketHandler implements AutoCloseable {
   @Autowired(required = false)
   public void setLoopService(LoopService loops) {
     this.loops = loops;
+  }
+
+  @Autowired(required = false)
+  public void setSessionStore(SessionStore sessions) {
+    this.sessions = sessions;
   }
 
   public boolean isLive(String workerId) {
@@ -151,18 +159,14 @@ public class PtyHub extends AbstractWebSocketHandler implements AutoCloseable {
   }
 
   AttachTarget resolve(String loopId, String target, String taskId, String termId, String dir) {
-    Loop loop = requireLoop(loopId);
+    return resolve(loopId, target, taskId, termId, dir, null);
+  }
+
+  AttachTarget resolve(String loopId, String target, String taskId, String termId, String dir, String cwdHint) {
     if ("shell".equals(target)) {
-      Path cwd = cwdOf(loop);
-      if (dir != null && !dir.isBlank()) {
-        Path next = WorkspaceBrowse.resolve(cwd, dir);
-        if (!java.nio.file.Files.isDirectory(next)) {
-          throw new ApiException(400, "不是目录: " + dir);
-        }
-        cwd = next;
-      }
-      return new AttachTarget(loop.getId(), null, shellWorkerId(loop.getId(), termId), cwd);
+      return resolveShell(loopId, termId, dir, cwdHint);
     }
+    Loop loop = requireLoop(loopId);
     if (taskId != null && !taskId.isBlank()) {
       Task t = task(loop, taskId);
       String workerId = t.getWorkerId();
@@ -209,7 +213,7 @@ public class PtyHub extends AbstractWebSocketHandler implements AutoCloseable {
     Map<String, String> q = query(session.getUri());
     try {
       AttachTarget at =
-          resolve(q.get("loopId"), q.get("target"), q.get("taskId"), q.get("termId"), q.get("dir"));
+          resolve(q.get("loopId"), q.get("target"), q.get("taskId"), q.get("termId"), q.get("dir"), q.get("cwd"));
       LivePty live = ensure(at.workerId(), at.cwd());
       live.viewers.add(session);
       session.getAttributes().put("workerId", at.workerId());
@@ -342,6 +346,62 @@ public class PtyHub extends AbstractWebSocketHandler implements AutoCloseable {
       throw new ApiException(503, "无法接手：未找到 " + kind + " adapter");
     }
     return agent.get();
+  }
+
+  private AttachTarget resolveShell(String loopId, String termId, String dir, String cwdHint) {
+    String key = loopId;
+    Path cwd = null;
+    Optional<Loop> loop = findLoop(loopId);
+    if (loop.isPresent()) {
+      key = loop.get().getId();
+      cwd = cwdOf(loop.get());
+    } else if (sessions != null && loopId != null && !loopId.isBlank()) {
+      Optional<SessionRecord> rec = sessions.findRecord(loopId);
+      if (rec.isPresent()) {
+        key = rec.get().workerId() == null || rec.get().workerId().isBlank() ? loopId : rec.get().workerId();
+        if (rec.get().cwd() != null && !rec.get().cwd().isBlank()) {
+          cwd = Path.of(rec.get().cwd()).toAbsolutePath().normalize();
+        }
+      }
+    }
+    if (cwd == null && cwdHint != null && !cwdHint.isBlank()) {
+      Path hinted = Path.of(cwdHint).toAbsolutePath().normalize();
+      if (java.nio.file.Files.isDirectory(hinted)) {
+        cwd = hinted;
+      }
+    }
+    if (cwd == null && loopId != null && !loopId.isBlank() && !loopId.contains(":")) {
+      Path asDir = Path.of(loopId).toAbsolutePath().normalize();
+      if (java.nio.file.Files.isDirectory(asDir)) {
+        cwd = asDir;
+        key = loopId;
+      }
+    }
+    if (cwd == null) {
+      cwd = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+    }
+    if (key == null || key.isBlank()) {
+      key = "chat";
+    }
+    if (dir != null && !dir.isBlank()) {
+      Path next = WorkspaceBrowse.resolve(cwd, dir);
+      if (!java.nio.file.Files.isDirectory(next)) {
+        throw new ApiException(400, "不是目录: " + dir);
+      }
+      cwd = next;
+    }
+    return new AttachTarget(key, null, shellWorkerId(key, termId), cwd);
+  }
+
+  private Optional<Loop> findLoop(String loopId) {
+    if (loopId != null && !loopId.isBlank()) {
+      Optional<Loop> found = store.get(loopId);
+      if (found.isPresent()) {
+        return found;
+      }
+      return Optional.empty();
+    }
+    return store.currentId().flatMap(store::get);
   }
 
   private Loop requireLoop(String loopId) {

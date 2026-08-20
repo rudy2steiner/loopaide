@@ -25,7 +25,10 @@ public record ChatDisplayEvent(
     if (toolKind("read") && path != null && !path.isBlank()) {
       return "Reading " + path;
     }
-    if ((toolKind("write") || toolKind("edit") || toolKind("strreplace")) && path != null && !path.isBlank()) {
+    if ((toolKind("edit") || toolKind("strreplace")) && path != null && !path.isBlank()) {
+      return (type != null && type.contains("completed") ? "Edited " : "Editing ") + path;
+    }
+    if (toolKind("write") && path != null && !path.isBlank()) {
       return "Writing " + path;
     }
     if (exploreTool()) {

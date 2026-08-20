@@ -53,6 +53,10 @@ public final class AssistantStream {
     sealed = true;
   }
 
+  public String generationText() {
+    return body.substring(generationStart);
+  }
+
   public String text() {
     return body.toString();
   }

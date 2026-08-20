@@ -34,8 +34,10 @@ class WiringTest {
     assertInstanceOf(DefaultLoopService.class, loops);
     assertTrue(subs.find("cursor").isPresent());
     assertTrue(subs.find("codex").isPresent());
+    assertTrue(subs.find("qodercli").isPresent());
     assertTrue(mains.find("cli-cursor").isPresent());
     assertTrue(mains.find("cli-codex").isPresent());
+    assertTrue(mains.find("cli-qodercli").isPresent());
   }
 
   @TestConfiguration

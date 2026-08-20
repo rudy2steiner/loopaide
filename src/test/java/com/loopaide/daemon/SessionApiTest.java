@@ -17,6 +17,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -39,6 +40,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -154,8 +157,9 @@ class SessionApiTest {
   @Test
   void logsByWorkerIdAndSessionIdReturnFullEventsMissingFileEmpty() throws Exception {
     SessionRecord pending = sessions.create("cursor", tmp.toString());
-    sessions.appendUser(pending.pending(), "hello");
-    SessionRecord bound = sessions.bind(pending.pending(), "sess-logs");
+    String localId = pending.pending();
+    sessions.appendUser(localId, "hello");
+    SessionRecord bound = sessions.bind(localId, "sess-logs");
     sessions.appendAssistant(bound.workerId(), "hi");
 
     mvc.perform(get("/api/logs").param("workerId", "cursor:sess-logs"))
@@ -170,6 +174,18 @@ class SessionApiTest {
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.events.length()").value(2))
         .andExpect(jsonPath("$.events[1].text").value("hi"));
+
+    mvc.perform(get("/api/logs").param("sessionId", localId))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.workerId").value("cursor:sess-logs"))
+        .andExpect(jsonPath("$.events.length()").value(2))
+        .andExpect(jsonPath("$.events[0].text").value("hello"));
+
+    mvc.perform(get("/api/sessions"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.sessions[0].workerId").value("cursor:sess-logs"))
+        .andExpect(jsonPath("$.sessions[0].pending").value(localId))
+        .andExpect(jsonPath("$.sessions[0].cwd").value(tmp.toString()));
 
     mvc.perform(get("/api/logs").param("sessionId", "missing-session"))
         .andExpect(status().isOk())
@@ -249,6 +265,44 @@ class SessionApiTest {
     assertEquals(1, resumes.size());
     assertEquals("native-resume", resumes.getFirst().nativeSessionId());
     verify(loops, never()).planAndReply(any(), any(Boolean.class), any());
+  }
+
+  @Test
+  void sessionChatStreamDoesNotRepeatPreToolTextAtEnd() throws Exception {
+    String preTool = "I'll read all three files in parallel.";
+    when(cursor.spawn(any()))
+        .thenReturn(
+            catSpec(
+                "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"native-sse-order\"}\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\""
+                    + preTool
+                    + "\"}}}\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call-read\",\"name\":\"Read\",\"input\":{\"file_path\":\"README.md\"}}}}\n"
+                    + "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-read\",\"content\":\"file body\"}]}}\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done reading.\"}}}\n"
+                    + "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\""
+                    + preTool
+                    + "\\nDone reading.\"}\n"));
+
+    MvcResult started =
+        mvc.perform(
+                post("/api/chat/stream")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.TEXT_EVENT_STREAM)
+                    .content("{\"message\":\"inspect\",\"kind\":\"cursor\",\"cwd\":\"" + tmp + "\"}"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    String body =
+        new String(
+            mvc.perform(asyncDispatch(started))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray(),
+            StandardCharsets.UTF_8);
+
+    assertTrue(body.contains("event:tool"));
+    assertTrue(body.lastIndexOf(preTool) < body.indexOf("event:tool"), body);
   }
 
   @Test

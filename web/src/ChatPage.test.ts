@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import App, { shouldSwitchSession } from "./App";
+import App, { NewLoopDialog, shouldSwitchSession } from "./App";
+import * as AppModule from "./App";
 import { ChatPage, sidebarSessions } from "./ChatPage";
 
 vi.mock("./ShellTerminal", () => ({
@@ -17,6 +18,40 @@ vi.mock("./ShellTerminal", () => ({
 const noop = () => undefined;
 
 describe("first-level Chat page", () => {
+  it("hydrates sessions without waiting for the slower app state", async () => {
+    let resolveState: ((value: { loops: never[] }) => void) | undefined;
+    let receivedState = false;
+    let receivedSessions = false;
+    const runAppPoll = (AppModule as unknown as {
+      runAppPoll?: (deps: {
+        loadState: () => Promise<{ loops: never[] }>;
+        loadSessions: () => Promise<{ sessions: never[] }>;
+        onState: (value: { loops: never[] }) => void;
+        onStateError: (error: unknown) => void;
+        onSessions: (value: { sessions: never[] }) => void;
+      }) => Promise<void>;
+    }).runAppPoll;
+    expect(runAppPoll).toBeTypeOf("function");
+    if (!runAppPoll) return;
+
+    const completed = runAppPoll({
+      loadState: () => new Promise((resolve) => { resolveState = resolve; }),
+      loadSessions: async () => ({ sessions: [] }),
+      onState: () => { receivedState = true; },
+      onStateError: () => undefined,
+      onSessions: () => { receivedSessions = true; },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(receivedSessions).toBe(true);
+    expect(receivedState).toBe(false);
+
+    resolveState?.({ loops: [] });
+    await completed;
+    expect(receivedState).toBe(true);
+  });
+
   it("switches workers when the selected agent kind differs", () => {
     expect(shouldSwitchSession({ workerId: "cursor:s1", kind: "cursor" }, "codex")).toBe(true);
     expect(shouldSwitchSession({ workerId: "cursor:s1", kind: "cursor" }, "cursor")).toBe(false);
@@ -33,6 +68,7 @@ describe("first-level Chat page", () => {
     expect(html).toContain("总览");
     expect(html).toContain("composer");
     expect(html).toContain("选择工作区");
+    expect(html).toContain('aria-label="在 Finder 中选择工作区"');
     expect(html).toContain("chat-landing");
     expect(html).toContain("landing-mist");
     expect(html).toContain("composer-mode-select");
@@ -47,6 +83,15 @@ describe("first-level Chat page", () => {
     expect(html).not.toContain("chat-main");
     expect(html).not.toContain("right-panel");
     expect(html).not.toContain('class="h1">总览');
+    expect(html).toContain("要做什么？");
+    expect(html).toContain("选一个工作区，或直接发第一句。");
+    expect(html).toContain("解释这个仓库");
+    expect(html).toContain("修一个报错");
+    expect(html).toContain("写一段提交说明");
+    expect(html).not.toContain("LOOP AIDE");
+    expect(html).not.toContain("今天想一起做点什么");
+    expect(html).not.toContain("chat-landing-kicker");
+    expect(html).not.toContain("landing-page-title");
   });
 
   it("keeps ordinary chat until a work dir is selected", () => {
@@ -74,6 +119,19 @@ describe("first-level Chat page", () => {
     expect(html).not.toContain("尚未绑定");
     expect(html).not.toContain('class="chat-head"');
     expect(html.split('aria-label="Agent"').length - 1).toBe(1);
+    expect(html).toContain("landing-page-title");
+    expect(html).toContain("闲聊");
+    expect(html).not.toContain("要做什么？");
+    expect(html).not.toContain("解释这个仓库");
+  });
+
+  it("uses Finder as the primary workspace chooser when creating a loop", () => {
+    const html = renderToStaticMarkup(
+      createElement(NewLoopDialog, { onClose: noop, onCreated: noop }),
+    );
+
+    expect(html).toContain("在 Finder 中选择…");
+    expect(html).not.toContain("上级目录");
   });
 
   it("renders the existing workspace | Chat split without loop Apply", () => {

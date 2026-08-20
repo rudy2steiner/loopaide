@@ -74,6 +74,7 @@ public class ApiController {
   private LoopService loops;
   private StreamReader streamReader;
   private SessionChatRunner sessionRunner;
+  private NativeDirectoryPicker directoryPicker;
 
   public ApiController(
       Store store,
@@ -105,6 +106,11 @@ public class ApiController {
   @Autowired(required = false)
   public void setSessionChatRunner(SessionChatRunner sessionRunner) {
     this.sessionRunner = sessionRunner;
+  }
+
+  @Autowired(required = false)
+  public void setDirectoryPicker(NativeDirectoryPicker directoryPicker) {
+    this.directoryPicker = directoryPicker;
   }
 
   @GetMapping("/api/state")
@@ -174,13 +180,35 @@ public class ApiController {
     return DirectoryBrowse.list(path);
   }
 
+  @PostMapping("/api/directories/pick")
+  public Map<String, Object> pickDirectory(@RequestBody Map<String, Object> body) {
+    if (directoryPicker == null) throw new ApiException(501, "原生目录选择器不可用");
+    NativeDirectoryPicker.PickResult result = directoryPicker.pick(str(body, "path"));
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("path", result.path());
+    out.put("cancelled", result.cancelled());
+    return out;
+  }
+
   @GetMapping("/api/models")
-  public Map<String, Object> models() {
+  public Map<String, Object> models(
+      @RequestParam(value = "kind", required = false) String kind) {
     Map<String, Object> body = new LinkedHashMap<>();
-    body.put("models", subs.find("cursor")
-        .filter(s -> s instanceof com.loopaide.workers.CursorSubAgent)
-        .map(s -> ((com.loopaide.workers.CursorSubAgent) s).models())
-        .orElse(List.of()));
+    List<SubAgent> agents;
+    if (kind != null && !kind.isBlank()) {
+      agents = subs.find(kind).map(List::of).orElse(List.of());
+    } else {
+      agents = subs.all();
+    }
+    List<Map<String, Object>> models = new ArrayList<>();
+    for (SubAgent agent : agents) {
+      for (Map<String, String> entry : agent.models()) {
+        Map<String, Object> row = new LinkedHashMap<>(entry);
+        row.put("kind", agent.kind());
+        models.add(row);
+      }
+    }
+    body.put("models", models);
     return body;
   }
 
@@ -818,6 +846,13 @@ public class ApiController {
       if (!includeAssistant && isInternalPromptEvent(event)) {
         return;
       }
+      if ("activity".equals(event.type())) {
+        String text = event.text();
+        if (text != null && !text.isBlank()) {
+          emitter.send(SseEmitter.event().name("activity").data(text));
+        }
+        return;
+      }
       if ("user".equals(event.type())) {
         emitter.send(SseEmitter.event().name("user").data(displayJson(event, "user")));
         return;
@@ -826,6 +861,10 @@ public class ApiController {
         if (includeAssistant) {
           emitter.send(SseEmitter.event().name("delta").data(displayJson(event, "assistant")));
         }
+        return;
+      }
+      if ("thinking".equals(event.type())) {
+        emitter.send(SseEmitter.event().name("thinking").data(displayJson(event, "thinking")));
         return;
       }
       if (event.type() != null && event.type().startsWith("tool")) {
@@ -976,17 +1015,7 @@ public class ApiController {
     SSE_EXEC.execute(
         () -> {
           try {
-            SessionChatRunner.TurnResult result =
-                sessionTurn(body, event -> sendDisplay(emitter, event, true));
-            if (!result.assistantText().isBlank()) {
-              Map<String, Object> payload = new LinkedHashMap<>();
-              payload.put("role", "assistant");
-              payload.put("text", result.assistantText());
-              if (result.assistantId() != null && !result.assistantId().isBlank()) {
-                payload.put("id", result.assistantId());
-              }
-              emitter.send(SseEmitter.event().name("assistant").data(mapper.writeValueAsString(payload)));
-            }
+            sessionTurn(body, event -> sendDisplay(emitter, event, true));
             emitter.complete();
           } catch (Exception e) {
             sendSseError(emitter, e);

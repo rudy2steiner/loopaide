@@ -3,6 +3,7 @@ package com.loopaide.session;
 import com.loopaide.workers.AssistantStream;
 import com.loopaide.workers.ChatDisplayEvent;
 import com.loopaide.workers.ChatDisplayParser;
+import com.loopaide.workers.PersistentSession;
 import com.loopaide.workers.SubAgent;
 import com.loopaide.workers.SubAgentRegistry;
 import com.loopaide.workers.WorkerTypes;
@@ -20,7 +21,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Print-mode Chat for an agent session. Spawn/resume/parse go through {@link SubAgentRegistry}
@@ -28,6 +32,7 @@ import java.util.function.Consumer;
  */
 @Component
 public class SessionChatRunner {
+  private static final Logger log = LoggerFactory.getLogger(SessionChatRunner.class);
   public record TurnResult(String workerId, String assistantText, String assistantId) {
     public TurnResult(String workerId, String assistantText) {
       this(workerId, assistantText, "");
@@ -49,6 +54,8 @@ public class SessionChatRunner {
   private final SubAgentRegistry subs;
   private final SessionNamer namer;
   private final ConcurrentHashMap<String, LiveTurn> live = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, PersistentSession> persistent = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, ReentrantLock> persistentLocks = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Composer> composers = new ConcurrentHashMap<>();
   private final CopyOnWriteArrayList<DisplayListener> displayListeners = new CopyOnWriteArrayList<>();
 
@@ -119,6 +126,18 @@ public class SessionChatRunner {
         liveEvents);
     SubAgent agent = subs.get(rec.kind());
     stopLive(rec);
+    if (agent.supportsPersistentSession()) {
+      return chatPersistent(message, rec, agent, composer, liveEvents);
+    }
+    return chatOneShot(message, rec, agent, composer, liveEvents);
+  }
+
+  private TurnResult chatOneShot(
+      String message,
+      SessionRecord rec,
+      SubAgent agent,
+      Composer composer,
+      Consumer<ChatDisplayEvent> liveEvents) {
     WorkerTypes.SpawnSpec spec = specOf(agent, rec, message, composer);
     Process process = start(spec);
     LiveTurn turn = new LiveTurn(process, rec);
@@ -138,18 +157,87 @@ public class SessionChatRunner {
     }
   }
 
+  private TurnResult chatPersistent(
+      String message,
+      SessionRecord rec,
+      SubAgent agent,
+      Composer composer,
+      Consumer<ChatDisplayEvent> liveEvents) {
+    ReentrantLock lock = persistentLock(rec);
+    lock.lock();
+    try {
+      PersistentSession session = persistentSession(rec, agent, composer);
+      LiveTurn turn = new LiveTurn(rec);
+      register(turn);
+      try {
+        session.send(message);
+        String assistant = consume(session, agent, turn, liveEvents);
+        maybeName(turn.rec, message, assistant);
+        return new TurnResult(turn.workerId(), assistant, turn.assistantId());
+      } catch (IOException e) {
+        closePersistentSession(rec);
+        throw new IllegalArgumentException("发送消息到持久会话失败", e);
+      } finally {
+        unregister(turn);
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private ReentrantLock persistentLock(SessionRecord rec) {
+    String ref = SessionStore.refOf(rec);
+    ReentrantLock existing = persistentLocks.get(ref);
+    if (existing != null) {
+      return existing;
+    }
+    if (rec.workerId() != null && !rec.workerId().isBlank()) {
+      existing = persistentLocks.get(rec.workerId());
+      if (existing != null) {
+        return existing;
+      }
+    }
+    if (rec.pending() != null && !rec.pending().isBlank()) {
+      existing = persistentLocks.get(rec.pending());
+      if (existing != null) {
+        return existing;
+      }
+    }
+    return persistentLocks.computeIfAbsent(ref, k -> new ReentrantLock());
+  }
+
+  private PersistentSession persistentSession(SessionRecord rec, SubAgent agent, Composer composer) {
+    String ref = SessionStore.refOf(rec);
+    PersistentSession session = persistent.get(ref);
+    if (session != null && session.isAlive()) {
+      return session;
+    }
+    if (session != null) {
+      closeQuietly(session);
+    }
+    Path dir = Path.of(rec.cwd() == null || rec.cwd().isBlank() ? defaultCwd(null) : rec.cwd());
+    try {
+      PersistentSession next = agent.createPersistentSession(new WorkerTypes.PersistentSessionRequest(dir, composer.model));
+      persistent.put(ref, next);
+      return next;
+    } catch (IOException e) {
+      throw new IllegalArgumentException("创建持久会话失败", e);
+    }
+  }
+
   public void stop(String workerId) {
     if (workerId == null || workerId.isBlank()) {
       throw new IllegalArgumentException("请提供 workerId");
     }
     LiveTurn turn = findLive(workerId);
-    if (turn != null) {
+    if (turn != null && turn.process != null) {
       turn.process.destroyForcibly();
       return;
     }
     SessionRecord rec = sessions.find(workerId);
     if (rec != null) {
       stopLive(rec);
+      closePersistentSession(rec);
     }
   }
 
@@ -271,39 +359,108 @@ public class SessionChatRunner {
     try (BufferedReader reader =
         new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
       String line;
+      long lastLineAt = System.currentTimeMillis();
+      int lineCount = 0;
+      int droppedCount = 0;
       while ((line = reader.readLine()) != null) {
-        String ref = turn.ref();
-        sessions.appendNdjson(ref, line);
-        agent.parseLine(line).ifPresent(event -> onParsed(turn, event));
-        ChatDisplayParser.parse(line).ifPresent(event -> onDisplay(turn, event, liveEvents));
+        long now = System.currentTimeMillis();
+        long gap = now - lastLineAt;
+        if (gap > 3000) {
+          log.warn("[consume] {}ms gap between lines wid={}", gap, turn.workerId());
+        }
+        lastLineAt = now;
+        lineCount++;
+        if (processLine(line, agent, turn, liveEvents)) {
+          droppedCount++;
+        }
       }
+      log.info("[consume] done wid={} lines={} dropped={}", turn.workerId(), lineCount, droppedCount);
     } catch (IOException e) {
       throw new IllegalArgumentException("读取会话输出失败", e);
     }
+    return finalizeAssistant(turn, liveEvents);
+  }
+
+  private String consume(
+      PersistentSession session, SubAgent agent, LiveTurn turn, Consumer<ChatDisplayEvent> liveEvents) {
+    String line;
+    long lastLineAt = System.currentTimeMillis();
+    int lineCount = 0;
+    int droppedCount = 0;
+    try {
+      while (!turn.isTerminal() && (line = session.nextLine()) != null) {
+        long now = System.currentTimeMillis();
+        long gap = now - lastLineAt;
+        if (gap > 3000) {
+          log.warn("[consume] {}ms gap between lines wid={}", gap, turn.workerId());
+        }
+        lastLineAt = now;
+        lineCount++;
+        if (processLine(line, agent, turn, liveEvents)) {
+          droppedCount++;
+        }
+      }
+      log.info("[consume] done wid={} lines={} dropped={}", turn.workerId(), lineCount, droppedCount);
+    } catch (IOException e) {
+      throw new IllegalArgumentException("读取会话输出失败", e);
+    }
+    return finalizeAssistant(turn, liveEvents);
+  }
+
+  private boolean processLine(
+      String line, SubAgent agent, LiveTurn turn, Consumer<ChatDisplayEvent> liveEvents) {
+    String ref = turn.ref();
+    sessions.appendNdjson(ref, line);
+    agent.parseLine(line).ifPresent(event -> onParsed(turn, event));
+    var display = ChatDisplayParser.parse(line);
+    if (display.isEmpty()) {
+      log.debug("[consume] parser dropped line wid={} prefix={}", turn.workerId(),
+          line.substring(0, Math.min(120, line.length())));
+      return true;
+    }
+    onDisplay(turn, display.get(), liveEvents);
+    return false;
+  }
+
+  private String finalizeAssistant(LiveTurn turn, Consumer<ChatDisplayEvent> liveEvents) {
     String text = turn.assistant.text();
-    if (!text.isBlank()) {
+    String segment = turn.assistant.generationText();
+    if (text.isBlank()) {
+      text = turn.completeText();
+      segment = text;
+    }
+    if (!segment.isBlank()) {
       String id = turn.ensureAssistantId();
-      sessions.appendAssistant(turn.ref(), text, id);
+      sessions.appendAssistant(turn.ref(), segment, id);
       emit(
           turn.workerId(),
-          new ChatDisplayEvent("assistant", null, null, null, null, text).withId(id),
+          new ChatDisplayEvent("assistant", null, null, null, null, segment).withId(id),
           liveEvents);
     }
     return text;
   }
 
   private void onParsed(LiveTurn turn, WorkerTypes.StreamEvent event) {
-    if (event.nativeSessionId() != null && !event.nativeSessionId().isBlank() && turn.pending() != null) {
+    if (event.terminalSuccess() || event.terminalFailure()) {
+      turn.markTerminal();
+    }
+    if (event.nativeSessionId() != null && !event.nativeSessionId().isBlank() && turn.needsBind()) {
+      String oldRef = turn.ref();
       SessionRecord bound = sessions.bind(turn.pending(), event.nativeSessionId());
       turn.bind(bound);
       rekey(turn);
+      rekeyPersistentSession(oldRef, bound);
+      rekeyPersistentLock(oldRef, bound);
     }
-    if (event.text() != null
-        && !event.text().isBlank()
-        && event.type() != null
-        && event.type().startsWith("result")
-        && turn.assistant.text().isBlank()) {
-      turn.assistant.onComplete(event.text());
+    if (event.text() != null && !event.text().isBlank() && event.type() != null) {
+      if (event.type().startsWith("result")) {
+        if (turn.assistant.text().isBlank()) {
+          turn.assistant.onComplete(event.text());
+        }
+      } else if (event.type().startsWith("item.")) {
+        // Codex emits complete agent_message items without streamed deltas; keep the last one.
+        turn.onCompleteText(event.text());
+      }
     }
   }
 
@@ -325,7 +482,14 @@ public class SessionChatRunner {
   private ChatDisplayEvent persistDisplay(LiveTurn turn, ChatDisplayEvent event) {
     if ("assistant".equals(event.type())) {
       if (event.complete()) {
-        turn.assistant.onComplete(event.text());
+        // Codex item.completed carries the authoritative snapshot. Keep it out of the
+        // streamed accumulator so multiple agent_message items (e.g. progress + final)
+        // resolve to the last completed item in onParsed/finalizeAssistant.
+        if (event.callId() != null && !event.callId().isBlank()) {
+          turn.onCompleteText(event.text());
+        } else {
+          turn.assistant.onComplete(event.text());
+        }
         return null;
       }
       return turn.assistant
@@ -333,9 +497,21 @@ public class SessionChatRunner {
           .map(delta -> event.withText(delta).withId(turn.ensureAssistantId()))
           .orElse(null);
     }
+    if ("thinking".equals(event.type())) {
+      if (event.complete()) {
+        turn.closeThought();
+        return null;
+      }
+      String text = event.text() == null ? "" : event.text();
+      if (text.isBlank()) {
+        return null;
+      }
+      return event.withId(turn.ensureThinkingId());
+    }
     if (event.type() == null || !event.type().startsWith("tool")) {
       return event;
     }
+    persistAssistantBeforeTool(turn);
     turn.assistant.onTool();
     String ref = turn.ref();
     if (isAsk(event)) {
@@ -353,6 +529,15 @@ public class SessionChatRunner {
     row.put("role", "tool");
     Map<String, Object> persisted = sessions.append(ref, row);
     return event.withId(stringId(persisted.get("id")));
+  }
+
+  private void persistAssistantBeforeTool(LiveTurn turn) {
+    String segment = turn.assistant.generationText();
+    if (segment.isBlank()) {
+      return;
+    }
+    sessions.appendAssistant(turn.ref(), segment, turn.ensureAssistantId());
+    turn.closeAssistant();
   }
 
   private void emit(String workerId, ChatDisplayEvent event, Consumer<ChatDisplayEvent> liveEvents) {
@@ -375,7 +560,7 @@ public class SessionChatRunner {
     if (turn == null && rec.pending() != null) {
       turn = findLive(rec.pending());
     }
-    if (turn != null && turn.process.isAlive()) {
+    if (turn != null && turn.process != null && turn.process.isAlive()) {
       turn.process.destroyForcibly();
       try {
         turn.process.waitFor();
@@ -383,6 +568,40 @@ public class SessionChatRunner {
         Thread.currentThread().interrupt();
       }
     }
+  }
+
+  private void rekeyPersistentSession(String oldRef, SessionRecord bound) {
+    PersistentSession session = persistent.get(oldRef);
+    if (session == null) {
+      return;
+    }
+    persistent.putIfAbsent(SessionStore.refOf(bound), session);
+    if (bound.workerId() != null && !bound.workerId().isBlank()) {
+      persistent.putIfAbsent(bound.workerId(), session);
+    }
+  }
+
+  private void rekeyPersistentLock(String oldRef, SessionRecord bound) {
+    ReentrantLock lock = persistentLocks.get(oldRef);
+    if (lock == null) {
+      return;
+    }
+    persistentLocks.putIfAbsent(SessionStore.refOf(bound), lock);
+    if (bound.workerId() != null && !bound.workerId().isBlank()) {
+      persistentLocks.putIfAbsent(bound.workerId(), lock);
+    }
+  }
+
+  private void closePersistentSession(SessionRecord rec) {
+    String ref = SessionStore.refOf(rec);
+    PersistentSession session = persistent.remove(ref);
+    if (session == null && rec.workerId() != null && !rec.workerId().isBlank()) {
+      session = persistent.remove(rec.workerId());
+    }
+    if (session == null && rec.pending() != null && !rec.pending().isBlank()) {
+      session = persistent.remove(rec.pending());
+    }
+    closeQuietly(session);
   }
 
   private void register(LiveTurn turn) {
@@ -418,9 +637,6 @@ public class SessionChatRunner {
   }
 
   private static String nativeId(SessionRecord rec) {
-    if (rec.pending() != null && !rec.pending().isBlank()) {
-      return "";
-    }
     String workerId = rec.workerId();
     if (workerId == null || workerId.isBlank()) {
       return "";
@@ -446,6 +662,16 @@ public class SessionChatRunner {
     return q instanceof List<?> list ? list : List.of();
   }
 
+  private static void closeQuietly(PersistentSession session) {
+    if (session == null) {
+      return;
+    }
+    try {
+      session.close();
+    } catch (RuntimeException ignored) {
+    }
+  }
+
   private static String stringId(Object id) {
     return id == null ? "" : id.toString();
   }
@@ -464,13 +690,55 @@ public class SessionChatRunner {
     private final AssistantStream assistant = new AssistantStream();
     private volatile SessionRecord rec;
     private volatile String assistantId;
+    private volatile String thinkingId;
+    private volatile String completeText;
+    private volatile boolean terminal;
 
     LiveTurn(Process process, SessionRecord rec) {
       this.process = process;
       this.rec = rec;
+      addAliases();
+    }
+
+    LiveTurn(SessionRecord rec) {
+      this.process = null;
+      this.rec = rec;
+      addAliases();
+    }
+
+    boolean isTerminal() {
+      return terminal;
+    }
+
+    void markTerminal() {
+      this.terminal = true;
+    }
+
+    private void addAliases() {
       addAlias(SessionStore.refOf(rec));
       addAlias(rec.pending());
       addAlias(rec.workerId());
+    }
+
+    String ensureThinkingId() {
+      String id = thinkingId;
+      if (id == null || id.isBlank()) {
+        id = UUID.randomUUID().toString();
+        thinkingId = id;
+      }
+      return id;
+    }
+
+    void closeThought() {
+      thinkingId = null;
+    }
+
+    void onCompleteText(String text) {
+      completeText = text;
+    }
+
+    String completeText() {
+      return completeText == null ? "" : completeText;
     }
 
     String ensureAssistantId() {
@@ -484,6 +752,10 @@ public class SessionChatRunner {
 
     String assistantId() {
       return assistantId == null ? "" : assistantId;
+    }
+
+    void closeAssistant() {
+      assistantId = null;
     }
 
     void bind(SessionRecord bound) {
@@ -508,6 +780,12 @@ public class SessionChatRunner {
 
     String pending() {
       return rec.pending();
+    }
+
+    boolean needsBind() {
+      return rec.pending() != null
+          && !rec.pending().isBlank()
+          && (rec.workerId() == null || rec.workerId().isBlank());
     }
 
     private void addAlias(String alias) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ancestorDirs, joinPath, parentDir, pickDefaultFile, validFileName, treeMenuItems, workspaceCopyPaths } from "./workspaceFiles";
+import { ancestorDirs, joinPath, parentDir, pickDefaultFile, validFileName, treeMenuItems, workspaceCopyPaths, workspaceRelPath } from "./workspaceFiles";
 
 describe("pickDefaultFile", () => {
   it("prefers README.md over other root files", () => {
@@ -84,5 +84,14 @@ describe("workspace path helpers", () => {
       abs: "/Users/xuandu/mywsp/loop/src/A.java",
       rel: "src/A.java",
     });
+  });
+
+  it("turns agent absolute paths into workspace-relative paths", () => {
+    expect(workspaceRelPath("/Users/xuandu/mywsp/loop", "/Users/xuandu/mywsp/loop/web/src/ChatUi.tsx")).toBe(
+      "web/src/ChatUi.tsx",
+    );
+    expect(workspaceRelPath("/Users/xuandu/mywsp/loop/", "web/src/ChatUi.tsx")).toBe("web/src/ChatUi.tsx");
+    expect(workspaceRelPath("/Users/xuandu/mywsp/loop", "file:///Users/xuandu/mywsp/loop/README.md")).toBe("README.md");
+    expect(workspaceRelPath("/tmp/ws", "/tmp/ws")).toBe("");
   });
 });

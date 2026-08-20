@@ -1,21 +1,28 @@
 package com.loopaide.session;
 
 import com.loopaide.workers.ChatDisplayEvent;
+import com.loopaide.workers.PersistentSession;
+import com.loopaide.workers.QoderCliSubAgent;
 import com.loopaide.workers.SubAgent;
 import com.loopaide.workers.SubAgentRegistry;
 import com.loopaide.workers.WorkerTypes;
 import com.loopaide.workers.CursorSubAgent;
+import com.loopaide.workers.CodexSubAgent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -25,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SessionChatRunnerTest {
@@ -135,6 +144,90 @@ class SessionChatRunnerTest {
             .reduce((a, b) -> b)
             .orElseThrow()
             .get("text"));
+  }
+
+  @Test
+  void streamedThinkingDeltasAreLiveAndStayOutOfAssistantText() throws Exception {
+    when(cursor.spawn(any()))
+        .thenReturn(
+            catSpec(
+                initLine("native-think")
+                    + "\n"
+                    + "{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"先看代码\",\"timestamp_ms\":1}\n"
+                    + "{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"再改\",\"timestamp_ms\":2}\n"
+                    + "{\"type\":\"thinking\",\"subtype\":\"completed\",\"timestamp_ms\":3}\n"
+                    + "{\"type\":\"assistant\",\"timestamp_ms\":4,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"好\"}]}}\n"));
+    List<ChatDisplayEvent> seen = new CopyOnWriteArrayList<>();
+    runner.onDisplay((workerId, event) -> seen.add(event));
+
+    SessionChatRunner.TurnResult result =
+        runner.chat("看一下", null, "cursor", tmp.toString(), null, null);
+
+    assertEquals("好", result.assistantText());
+    List<ChatDisplayEvent> thoughts =
+        seen.stream().filter(event -> "thinking".equals(event.type())).toList();
+    assertEquals(List.of("先看代码", "再改"), thoughts.stream().map(ChatDisplayEvent::text).toList());
+    assertEquals(1, thoughts.stream().map(event -> event.toCard().get("id")).distinct().count());
+    assertTrue(
+        store.get("cursor:native-think").events().stream()
+            .noneMatch(row -> "thinking".equals(row.get("role"))));
+  }
+
+  @Test
+  void qoderStreamEventDeltasRenderLiveThinkingAndText() throws Exception {
+    when(cursor.spawn(any()))
+        .thenReturn(
+            catSpec(
+                initLine("native-qoder-stream")
+                    + "\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先看\"}}}\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"代码\"}}}\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"好\"}}}\n"
+                    + "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"好\"}\n"));
+    List<ChatDisplayEvent> seen = new CopyOnWriteArrayList<>();
+    runner.onDisplay((workerId, event) -> seen.add(event));
+
+    SessionChatRunner.TurnResult result =
+        runner.chat("看一下", null, "cursor", tmp.toString(), null, null);
+
+    assertEquals("好", result.assistantText());
+    List<ChatDisplayEvent> thoughts =
+        seen.stream().filter(event -> "thinking".equals(event.type())).toList();
+    assertEquals(List.of("先看", "代码"), thoughts.stream().map(ChatDisplayEvent::text).toList());
+    assertEquals(1, thoughts.stream().map(event -> event.toCard().get("id")).distinct().count());
+    assertTrue(
+        store.get("cursor:native-qoder-stream").events().stream()
+            .noneMatch(row -> "thinking".equals(row.get("role"))));
+  }
+
+  @Test
+  void assistantTextBeforeToolIsPersistedBeforeTool() throws Exception {
+    when(cursor.spawn(any()))
+        .thenReturn(
+            catSpec(
+                initLine("native-text-tool-text")
+                    + "\n"
+                    + streamEventTextDelta("I'll read all three files in parallel.")
+                    + "\n"
+                    + "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call-read\",\"name\":\"Read\",\"input\":{\"file_path\":\"README.md\"}}}}\n"
+                    + "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-read\",\"content\":\"file body\",\"tool_use_result\":{\"exitCode\":0}}]}}\n"
+                    + streamEventTextDelta("Done reading.")
+                    + "\n"
+                    + "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"I'll read all three files in parallel.\\nDone reading.\"}\n"));
+
+    SessionChatRunner.TurnResult result =
+        runner.chat("inspect", null, "cursor", tmp.toString(), null, null);
+
+    assertEquals("I'll read all three files in parallel.\nDone reading.", result.assistantText());
+    SessionSnapshot snap = store.get("cursor:native-text-tool-text");
+    assertEquals(
+        List.of("user", "assistant", "tool", "tool", "assistant"),
+        snap.events().stream().map(row -> String.valueOf(row.get("role"))).toList());
+    assertEquals("I'll read all three files in parallel.", snap.events().get(1).get("text"));
+    assertEquals("Read", snap.events().get(2).get("tool"));
+    assertEquals("Done reading.", snap.events().get(4).get("text"));
+    assertFalse(snap.events().get(1).get("id").equals(snap.events().get(4).get("id")));
   }
 
   @Test
@@ -288,6 +381,74 @@ class SessionChatRunnerTest {
     assertEquals("native-live", resumes.getFirst().nativeSessionId());
   }
 
+  @Test
+  void codexAgentMessageBecomesAssistantText() throws Exception {
+    SubAgent codex = mockCodex();
+    when(codex.spawn(any()))
+        .thenReturn(
+            catSpec(
+                "{\"type\":\"thread.started\",\"thread_id\":\"01a01a53-f32e-7360-b030-f8fc4d0e134c\"}\n"
+                    + "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"I'm briefly loading the workspace workflow skill.\"}}\n"
+                    + "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Hi! What are we working on today?\"}}\n"
+                    + "{\"type\":\"turn.completed\"}\n"));
+    SubAgentRegistry registry = new SubAgentRegistry();
+    registry.register(codex);
+    runner = new SessionChatRunner(store, registry);
+
+    SessionChatRunner.TurnResult result = runner.chat("hi", null, "codex", tmp.toString(), null, null);
+
+    assertEquals("codex:01a01a53-f32e-7360-b030-f8fc4d0e134c", result.workerId());
+    assertEquals("Hi! What are we working on today?", result.assistantText());
+    SessionSnapshot snap = store.get("codex:01a01a53-f32e-7360-b030-f8fc4d0e134c");
+    assertEquals(
+        "Hi! What are we working on today?",
+        snap.events().stream()
+            .filter(row -> "assistant".equals(row.get("role")))
+            .reduce((a, b) -> b)
+            .orElseThrow()
+            .get("text"));
+  }
+
+  @Test
+  void persistentSessionIsReusedAcrossTurnsAndStreamsDeltas() throws Exception {
+    SubAgent qoder = mockPersistentQoderCli();
+    BlockingQueue<String> output = new LinkedBlockingQueue<>();
+    FakePersistentSession session = new FakePersistentSession(output);
+    when(qoder.createPersistentSession(any())).thenReturn(session);
+    SubAgentRegistry registry = new SubAgentRegistry();
+    registry.register(qoder);
+    runner = new SessionChatRunner(store, registry);
+    List<ChatDisplayEvent> seen = new CopyOnWriteArrayList<>();
+    runner.onDisplay((workerId, event) -> seen.add(event));
+
+    output.put(initLine("native-persist"));
+    output.put(streamEventThinkingDelta("思考1"));
+    output.put(streamEventTextDelta("答1"));
+    output.put("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"答1\"}");
+
+    SessionChatRunner.TurnResult first =
+        runner.chat("问题1", null, "qodercli", tmp.toString(), null, null);
+
+    assertEquals("qodercli:native-persist", first.workerId());
+    assertEquals("答1", first.assistantText());
+    assertEquals(List.of("问题1"), session.sent);
+    List<ChatDisplayEvent> firstThoughts =
+        seen.stream().filter(e -> "thinking".equals(e.type())).toList();
+    assertEquals(1, firstThoughts.size());
+    assertEquals("思考1", firstThoughts.getFirst().text());
+
+    output.put(streamEventTextDelta("答2"));
+    output.put("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"答2\"}");
+
+    SessionChatRunner.TurnResult second =
+        runner.chat("问题2", first.workerId(), null, tmp.toString(), null, null);
+
+    assertEquals("qodercli:native-persist", second.workerId());
+    assertEquals("答2", second.assistantText());
+    assertEquals(List.of("问题1", "问题2"), session.sent);
+    verify(qoder, times(1)).createPersistentSession(any());
+  }
+
   private String waitTitle(String workerId, String expected) throws InterruptedException {
     long deadline = System.currentTimeMillis() + 5_000;
     String title = "";
@@ -330,6 +491,19 @@ class SessionChatRunnerTest {
     return "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"" + sessionId + "\"}";
   }
 
+  private static SubAgent mockCodex() {
+    SubAgent codex = mock(SubAgent.class);
+    CodexSubAgent real = new CodexSubAgent("/none");
+    when(codex.kind()).thenReturn("codex");
+    when(codex.discover())
+        .thenReturn(Optional.of(new WorkerTypes.Discovered("codex", Path.of("/bin/true"))));
+    when(codex.selectableAsSub()).thenReturn(true);
+    when(codex.parseLine(any())).thenAnswer(inv -> real.parseLine(inv.getArgument(0)));
+    when(codex.formatWorkerId(any())).thenAnswer(inv -> "codex:" + inv.getArgument(0));
+    when(codex.parseNativeId(any())).thenAnswer(inv -> real.parseNativeId(inv.getArgument(0)));
+    return codex;
+  }
+
   private static SubAgent mockCursor() {
     SubAgent cursor = mock(SubAgent.class);
     CursorSubAgent real = new CursorSubAgent("/none");
@@ -341,5 +515,62 @@ class SessionChatRunnerTest {
     when(cursor.formatWorkerId(any())).thenAnswer(inv -> "cursor:" + inv.getArgument(0));
     when(cursor.parseNativeId(any())).thenAnswer(inv -> real.parseNativeId(inv.getArgument(0)));
     return cursor;
+  }
+
+  private static SubAgent mockPersistentQoderCli() {
+    SubAgent qoder = mock(SubAgent.class);
+    QoderCliSubAgent real = new QoderCliSubAgent("/none");
+    when(qoder.kind()).thenReturn("qodercli");
+    when(qoder.discover())
+        .thenReturn(Optional.of(new WorkerTypes.Discovered("qodercli", Path.of("/bin/true"))));
+    when(qoder.selectableAsSub()).thenReturn(true);
+    when(qoder.supportsPersistentSession()).thenReturn(true);
+    when(qoder.parseLine(any())).thenAnswer(inv -> real.parseLine(inv.getArgument(0)));
+    when(qoder.formatWorkerId(any())).thenAnswer(inv -> "qodercli:" + inv.getArgument(0));
+    when(qoder.parseNativeId(any())).thenAnswer(inv -> real.parseNativeId(inv.getArgument(0)));
+    return qoder;
+  }
+
+  private static String streamEventThinkingDelta(String text) {
+    return "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" + text + "\"}}}";
+  }
+
+  private static String streamEventTextDelta(String text) {
+    return "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" + text + "\"}}}";
+  }
+
+  private static final class FakePersistentSession implements PersistentSession {
+    private final BlockingQueue<String> lines;
+    private final List<String> sent = new ArrayList<>();
+    private volatile boolean alive = true;
+
+    FakePersistentSession(BlockingQueue<String> lines) {
+      this.lines = lines;
+    }
+
+    @Override
+    public void send(String prompt) {
+      sent.add(prompt);
+    }
+
+    @Override
+    public String nextLine() throws IOException {
+      try {
+        return lines.take();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("interrupted", e);
+      }
+    }
+
+    @Override
+    public boolean isAlive() {
+      return alive;
+    }
+
+    @Override
+    public void close() {
+      alive = false;
+    }
   }
 }

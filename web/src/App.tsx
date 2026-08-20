@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   createSession,
   deleteSession,
@@ -6,6 +6,7 @@ import {
   getDirectories,
   getSessions,
   getState,
+  pickDirectory,
   postJson,
   renameSession,
   setSessionCwd,
@@ -18,10 +19,15 @@ import {
 import { ChatPage, sidebarSessions } from "./ChatPage";
 import { SessionChip } from "./ChatUi";
 import { DashboardPage } from "./DashboardPage";
-import { LoopDetail } from "./LoopDetail";
 import { LoopsPage } from "./LoopsPage";
+import { agentLabel } from "./agentLabel";
 import { currentStageId, detailLoop, displayStatus, stageRoundLabel } from "./loopView";
+import { nativeSessionId, sessionFromList, sessionIdFromSearch, urlWithWorkerSession } from "./sessionId";
 import { Sidebar, type SidebarPage } from "./Sidebar";
+
+const LoopDetail = lazy(() =>
+  import("./LoopDetail").then((module) => ({ default: module.LoopDetail })),
+);
 
 type Page = "chat" | "loops" | "dashboard" | "detail";
 
@@ -32,6 +38,18 @@ export function shouldSwitchSession(
   return Boolean(session?.workerId && session.kind && nextKind.trim() && session.kind !== nextKind.trim());
 }
 
+export async function runAppPoll<TState, TSessions>(deps: {
+  loadState: () => Promise<TState>;
+  loadSessions: () => Promise<TSessions>;
+  onState: (value: TState) => void;
+  onStateError: (error: unknown) => void;
+  onSessions: (value: TSessions) => void;
+}): Promise<void> {
+  const stateRequest = deps.loadState().then(deps.onState, deps.onStateError);
+  const sessionsRequest = deps.loadSessions().then(deps.onSessions, () => undefined);
+  await Promise.all([stateRequest, sessionsRequest]);
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>("chat");
   const [state, setState] = useState<AppState>({ loops: [] });
@@ -39,7 +57,14 @@ export default function App() {
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const [selectedCreatedAt, setSelectedCreatedAt] = useState<string | null>(null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [chatKind, setChatKind] = useState("");
+  const [chatKind, setChatKind] = useState(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      return window.localStorage.getItem("loopaide:agent-kind") || "";
+    } catch {
+      return "";
+    }
+  });
   const [draftCwd, setDraftCwd] = useState("");
   const [apiError, setApiError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
@@ -52,44 +77,86 @@ export default function App() {
   const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
   const autoSelectedSession = useRef(false);
+  const initialUrlSessionId = useRef(
+    typeof window === "undefined" ? null : sessionIdFromSearch(window.location.search),
+  );
+
+  useEffect(() => {
+    if (!chatKind) return;
+    try {
+      window.localStorage.setItem("loopaide:agent-kind", chatKind);
+    } catch {
+      // Ignore unavailable local storage.
+    }
+  }, [chatKind]);
+
+  function syncSessionUrl(workerId: string | null, mode: "push" | "replace") {
+    if (typeof window === "undefined") return;
+    const next = urlWithWorkerSession(window.location.href, workerId);
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (next === current) return;
+    if (mode === "push") window.history.pushState(null, "", next);
+    else window.history.replaceState(null, "", next);
+  }
+
+  function selectSessionFromNavigation(session: SessionInfo | null) {
+    autoSelectedSession.current = true;
+    setSelectedWorkerId(session?.workerId || null);
+    setSelectedCreatedAt(session?.createdAt || null);
+    setDraftCwd("");
+    if (session?.kind) setChatKind(session.kind);
+    setPage("chat");
+  }
 
   useEffect(() => {
     let cancelled = false;
     async function poll() {
-      try {
-        const next = await getState();
-        if (!cancelled) {
+      await runAppPoll({
+        loadState: getState,
+        loadSessions: getSessions,
+        onState: (next) => {
+          if (cancelled) return;
           setState(next);
           setApiError(null);
           setConnected(true);
-        }
-      } catch (err) {
-        if (!cancelled) {
+        },
+        onStateError: (err) => {
+          if (cancelled) return;
           setConnected(false);
           setApiError(err instanceof Error ? err.message : "无法连接本地服务");
-        }
-      }
-      try {
-        const next = await getSessions();
-        if (!cancelled) {
+        },
+        onSessions: (next) => {
+          if (cancelled) return;
           setSessions(next.sessions);
           if (!autoSelectedSession.current && next.sessions.length) {
-            const latest = [...next.sessions].sort((a, b) => {
-              const at = Date.parse(a.lastAt || a.createdAt || "") || 0;
-              const bt = Date.parse(b.lastAt || b.createdAt || "") || 0;
-              return bt - at;
-            })[0];
-            if (latest?.workerId) {
+            const requested = sessionFromList(next.sessions, initialUrlSessionId.current);
+            if (initialUrlSessionId.current && !requested) {
               autoSelectedSession.current = true;
-              setSelectedWorkerId(latest.workerId);
-              setSelectedCreatedAt(latest.createdAt || null);
-              if (latest.kind) setChatKind(latest.kind);
+              setSelectedWorkerId(null);
+              setSelectedCreatedAt(null);
+              setNotice("找不到该会话，链接可能已失效");
+              setPage("chat");
+              return;
+            }
+            const selected =
+              requested ??
+              [...next.sessions].sort((a, b) => {
+                const at = Date.parse(a.lastAt || a.createdAt || "") || 0;
+                const bt = Date.parse(b.lastAt || b.createdAt || "") || 0;
+                return bt - at;
+              })[0];
+            if (selected?.workerId) {
+              autoSelectedSession.current = true;
+              setNotice(null);
+              setSelectedWorkerId(selected.workerId);
+              setSelectedCreatedAt(selected.createdAt || null);
+              if (selected.kind) setChatKind(selected.kind);
+              initialUrlSessionId.current = nativeSessionId(selected.workerId);
+              syncSessionUrl(selected.workerId, "replace");
             }
           }
-        }
-      } catch {
-        /* session API landing in parallel */
-      }
+        },
+      });
     }
     void poll();
     const timer = setInterval(() => void poll(), 2000);
@@ -98,6 +165,31 @@ export default function App() {
       clearInterval(timer);
     };
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPopState = () => {
+      const requestedId = sessionIdFromSearch(window.location.search);
+      initialUrlSessionId.current = requestedId;
+      const requested = sessionFromList(sessions, requestedId);
+      if (requested) {
+        selectSessionFromNavigation(requested);
+        setNotice(null);
+        const canonical = urlWithWorkerSession(window.location.href, requested.workerId);
+        window.history.replaceState(null, "", canonical);
+        return;
+      }
+      if (!requestedId) {
+        selectSessionFromNavigation(null);
+        setNotice(null);
+        return;
+      }
+      selectSessionFromNavigation(null);
+      setNotice("找不到该会话，链接可能已失效");
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [sessions]);
 
   useEffect(() => {
     let cancelled = false;
@@ -163,6 +255,8 @@ export default function App() {
     setSelectedCreatedAt(null);
     setDraftCwd("");
     setPage("chat");
+    initialUrlSessionId.current = null;
+    syncSessionUrl(null, "push");
   }
 
   async function ensureSession(opts: { kind: string; cwd?: string }) {
@@ -173,6 +267,8 @@ export default function App() {
     setSelectedCreatedAt(created.createdAt || null);
     setDraftCwd("");
     if (created.kind) setChatKind(created.kind);
+    initialUrlSessionId.current = nativeSessionId(created.workerId);
+    syncSessionUrl(created.workerId, "push");
     return created;
   }
 
@@ -192,6 +288,8 @@ export default function App() {
       setSelectedCreatedAt(created.createdAt || null);
       setChatKind(created.kind || next);
       setPage("chat");
+      initialUrlSessionId.current = nativeSessionId(created.workerId);
+      syncSessionUrl(created.workerId, "push");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "切换 agent 失败");
     }
@@ -273,6 +371,8 @@ export default function App() {
             setSelectedCreatedAt(found?.createdAt || null);
             if (found?.kind) setChatKind(found.kind);
             setPage("chat");
+            initialUrlSessionId.current = nativeSessionId(id);
+            syncSessionUrl(id, "push");
           }}
           onRenameSession={(id) => {
             const found = sessions.find((item) => item.workerId === id);
@@ -306,32 +406,34 @@ export default function App() {
               onNew={() => setCreating(true)}
             />
           ) : (
-            <LoopDetail
-              loop={loop}
-              selectedTaskId={selectedTaskId}
-              focus={focus}
-              selectedStage={selectedStage}
-              onSelectStage={setSelectedStage}
-              onSelectTask={(id) => {
-                setSelectedTaskId(id);
-                setFocus(id);
-              }}
-              onSelectMain={() => setFocus("main")}
-              onNotice={setNotice}
-              onBack={() => {
-                setPage("loops");
-              }}
-              onMarkDone={(id) => {
-                void postJson("/api/done", { taskId: id }).catch((err) =>
-                  setNotice(err instanceof Error ? err.message : "标记完成失败"),
-                );
-              }}
-              onMarkFail={(id) => {
-                void postJson("/api/fail", { taskId: id }).catch((err) =>
-                  setNotice(err instanceof Error ? err.message : "标记失败失败"),
-                );
-              }}
-            />
+            <Suspense fallback={<div className="page-loading">正在加载循环详情…</div>}>
+              <LoopDetail
+                loop={loop}
+                selectedTaskId={selectedTaskId}
+                focus={focus}
+                selectedStage={selectedStage}
+                onSelectStage={setSelectedStage}
+                onSelectTask={(id) => {
+                  setSelectedTaskId(id);
+                  setFocus(id);
+                }}
+                onSelectMain={() => setFocus("main")}
+                onNotice={setNotice}
+                onBack={() => {
+                  setPage("loops");
+                }}
+                onMarkDone={(id) => {
+                  void postJson("/api/done", { taskId: id }).catch((err) =>
+                    setNotice(err instanceof Error ? err.message : "标记完成失败"),
+                  );
+                }}
+                onMarkFail={(id) => {
+                  void postJson("/api/fail", { taskId: id }).catch((err) =>
+                    setNotice(err instanceof Error ? err.message : "标记失败失败"),
+                  );
+                }}
+              />
+            </Suspense>
           )}
         </main>
       </div>
@@ -380,6 +482,8 @@ export default function App() {
                   setSelectedWorkerId(next?.workerId || null);
                   setSelectedCreatedAt(next?.createdAt || null);
                   if (next?.kind) setChatKind(next.kind);
+                  initialUrlSessionId.current = nativeSessionId(next?.workerId);
+                  syncSessionUrl(next?.workerId || null, "replace");
                 }
               })
               .catch((err) => setNotice(err instanceof Error ? err.message : "删除失败"));
@@ -468,12 +572,10 @@ function DeleteSessionDialog({
 }
 
 function kindLabel(kind?: string) {
-  if (kind === "cli-cursor") return "cursor";
-  if (kind === "cli-codex") return "codex";
-  return kind || "";
+  return agentLabel(kind);
 }
 
-function NewLoopDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (id?: string) => void }) {
+export function NewLoopDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (id?: string) => void }) {
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [busy, setBusy] = useState(false);
@@ -483,12 +585,14 @@ function NewLoopDialog({ onClose, onCreated }: { onClose: () => void; onCreated:
   const [dirs, setDirs] = useState<DirectorySnapshot | null>(null);
   const [workspace, setWorkspace] = useState("");
   const [pathInput, setPathInput] = useState("");
+  const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [picking, setPicking] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const [snap, initialDirs] = await Promise.all([getAgents(), getDirectories()]);
+        const snap = await getAgents();
         if (cancelled) return;
         const fromMain = snap.mainAgents.filter((agent) => agent.discovered && agent.kind);
         const list = fromMain.length
@@ -496,13 +600,10 @@ function NewLoopDialog({ onClose, onCreated }: { onClose: () => void; onCreated:
           : snap.subAgents.filter((agent) => agent.discovered && agent.selectableAsMain !== false && agent.kind);
         setMains(list);
         if (list.length) setMain(list[0].kind);
-        setDirs(initialDirs);
-        setWorkspace(initialDirs.path);
-        setPathInput(initialDirs.path);
       } catch {
         if (!cancelled) {
           setMains(null);
-          setErr("无法加载 Agent 或工作区目录");
+          setErr("无法加载 Agent");
         }
       }
     })();
@@ -517,8 +618,28 @@ function NewLoopDialog({ onClose, onCreated }: { onClose: () => void; onCreated:
       const next = await getDirectories(path);
       setDirs(next);
       setPathInput(next.path);
+      setFallbackOpen(true);
     } catch (error) {
       setErr(error instanceof Error ? error.message : "无法打开目录");
+    }
+  }
+
+  async function chooseWorkspace() {
+    if (picking) return;
+    setPicking(true);
+    setErr(null);
+    try {
+      const picked = await pickDirectory(workspace);
+      if (!picked.cancelled && picked.path) {
+        setWorkspace(picked.path);
+        setPathInput(picked.path);
+        setFallbackOpen(false);
+      }
+    } catch (error) {
+      setErr(error instanceof Error ? `${error.message}，可改用下方目录浏览器。` : "无法打开 Finder");
+      await browse(workspace);
+    } finally {
+      setPicking(false);
     }
   }
 
@@ -590,33 +711,48 @@ function NewLoopDialog({ onClose, onCreated }: { onClose: () => void; onCreated:
         </label>
         <div className="field">
           <span>工作区</span>
-          <div className="path-bar">
-            <input value={pathInput} onChange={(e) => setPathInput(e.target.value)} />
-            <button className="btn small" type="button" onClick={() => void browse(pathInput)}>
-              打开
+          <div className={`native-workspace-picker${workspace ? " selected" : ""}`}>
+            <div className="native-workspace-path" title={workspace}>
+              <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3 7h6l2 2h10v10H3V7z" />
+              </svg>
+              <span>{workspace || "尚未选择工作区"}</span>
+            </div>
+            <button className="btn native-workspace-button" type="button" disabled={picking} onClick={() => void chooseWorkspace()}>
+              {picking ? "等待 Finder…" : "在 Finder 中选择…"}
             </button>
           </div>
-          <div className="directory-picker">
-            {dirs?.parent ? (
-              <button type="button" onClick={() => void browse(dirs.parent)}>
-                <span>↩</span>
-                <span>上级目录</span>
+          {fallbackOpen ? (
+            <div className="directory-fallback">
+              <div className="path-bar">
+                <input value={pathInput} onChange={(e) => setPathInput(e.target.value)} />
+                <button className="btn small" type="button" onClick={() => void browse(pathInput)}>
+                  打开
+                </button>
+              </div>
+              <div className="directory-picker">
+                {dirs?.parent ? (
+                  <button type="button" onClick={() => void browse(dirs.parent)}>
+                    <span>↩</span>
+                    <span>上级目录</span>
+                  </button>
+                ) : null}
+                {dirs?.directories.map((dir) => (
+                  <button key={dir.path} type="button" onClick={() => void browse(dir.path)} title={dir.path}>
+                    <span>▸</span>
+                    <span>{dir.name}</span>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className={`workspace-choice${workspace === dirs?.path ? " selected" : ""}`}
+                onClick={() => dirs && setWorkspace(dirs.path)}
+              >
+                {workspace === dirs?.path ? "✓ 已选择" : "选择当前目录"}：{dirs?.path || "加载中…"}
               </button>
-            ) : null}
-            {dirs?.directories.map((dir) => (
-              <button key={dir.path} type="button" onClick={() => void browse(dir.path)} title={dir.path}>
-                <span>▸</span>
-                <span>{dir.name}</span>
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className={`workspace-choice${workspace === dirs?.path ? " selected" : ""}`}
-            onClick={() => dirs && setWorkspace(dirs.path)}
-          >
-            {workspace === dirs?.path ? "✓ 已选择" : "选择当前目录"}：{dirs?.path || "加载中…"}
-          </button>
+            </div>
+          ) : null}
         </div>
         <label className="field">
           <span>主 Agent</span>

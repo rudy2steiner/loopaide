@@ -31,6 +31,36 @@ class ChatDisplayParserTest {
   }
 
   @Test
+  void thinkingDeltaStreamsAsThinkingEvent() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"用户希望优化 acting\",\"timestamp_ms\":1}")
+            .orElseThrow();
+    assertEquals("thinking", event.type());
+    assertEquals("用户希望优化 acting", event.text());
+    assertFalse(event.complete());
+  }
+
+  @Test
+  void thinkingCompletedSealsTheThought() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse("{\"type\":\"thinking\",\"subtype\":\"completed\",\"timestamp_ms\":2}")
+            .orElseThrow();
+    assertEquals("thinking", event.type());
+    assertTrue(event.complete());
+  }
+
+  @Test
+  void activityIgnoresThinkingDeltas() {
+    assertEquals(
+        "Reading a.java",
+        ChatDisplayParser.activity(
+            java.util.List.of(
+                "{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"先看代码\",\"timestamp_ms\":1}",
+                "{\"type\":\"tool_call\",\"subtype\":\"started\",\"tool_call\":{\"readToolCall\":{\"args\":{\"path\":\"a.java\"}}}}")));
+  }
+
+  @Test
   void reconnectRetryIsControlEvent() {
     ChatDisplayEvent event =
         ChatDisplayParser.parse("{\"type\":\"retry\",\"subtype\":\"starting\",\"attempt\":1}").orElseThrow();
@@ -61,6 +91,17 @@ class ChatDisplayParserTest {
   }
 
   @Test
+  void readOffsetAndLimitBecomeStartAndEndLine() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"tool_call\",\"subtype\":\"completed\",\"call_id\":\"c-read\",\"tool_call\":{\"readToolCall\":{\"args\":{\"path\":\"web/src/ChatUi.test.ts\",\"offset\":176,\"limit\":22},\"result\":{\"success\":{\"totalLines\":900}}}}}")
+            .orElseThrow();
+    assertEquals(176, event.toCard().get("startLine"));
+    assertEquals(197, event.toCard().get("endLine"));
+    assertEquals(900, event.totalLines());
+  }
+
+  @Test
   void writeStartedAppearsAsCardWithPath() {
     ChatDisplayEvent event =
         ChatDisplayParser.parse(
@@ -84,6 +125,21 @@ class ChatDisplayParserTest {
     assertEquals("edit", event.tool());
     assertEquals("src/Auth.java", event.path());
     assertEquals("c-edit", event.callId());
+    assertEquals("a", event.toCard().get("oldString"));
+    assertEquals("b", event.toCard().get("newString"));
+    assertEquals("Editing src/Auth.java", event.activity());
+  }
+
+  @Test
+  void editCompletedActivityIsEdited() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"tool_call\",\"subtype\":\"completed\",\"call_id\":\"c-edit\",\"tool_call\":{\"editToolCall\":{\"args\":{\"path\":\"src/Auth.java\",\"old_string\":\"landing?: boolean;\\n  onNotice: (msg: string | null) => void;\",\"new_string\":\"landing?: boolean;\\n  onDraftChange?: (text: string) => void;\\n  onNotice: (msg: string | null) => void;\"},\"result\":{\"success\":{}}}}}")
+            .orElseThrow();
+    assertEquals("tool.completed", event.type());
+    assertEquals("Edited src/Auth.java", event.activity());
+    assertTrue(String.valueOf(event.toCard().get("oldString")).contains("onNotice"));
+    assertTrue(String.valueOf(event.toCard().get("newString")).contains("onDraftChange"));
   }
 
   @Test
@@ -148,11 +204,163 @@ class ChatDisplayParserTest {
   }
 
   @Test
+  void qoderAssistantTextBecomesAssistantEvent() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi there!\"}]}}")
+            .orElseThrow();
+    assertEquals("assistant", event.type());
+    assertEquals("Hi there!", event.text());
+  }
+
+  @Test
+  void codexCommandItemsBecomeToolLifecycleEvents() {
+    ChatDisplayEvent started = ChatDisplayParser.parse(
+            "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"rg -n SSE\"}}")
+        .orElseThrow();
+    ChatDisplayEvent completed = ChatDisplayParser.parse(
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"rg -n SSE\",\"aggregated_output\":\"src/api.ts:1\"}}")
+        .orElseThrow();
+    assertEquals("tool.started", started.type());
+    assertEquals("tool.completed", completed.type());
+    assertEquals("item_1", completed.callId());
+    assertEquals("Bash", completed.tool());
+  }
+
+  @Test
+  void codexAgentMessageItemsBecomeAssistantEvents() {
+    ChatDisplayEvent event = ChatDisplayParser.parse(
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"分析完成\"}}")
+        .orElseThrow();
+    assertEquals("assistant", event.type());
+    assertEquals("分析完成", event.text());
+  }
+
+  @Test
+  void qoderStreamToolUseStartsToolCard() {
+    ChatDisplayEvent event = ChatDisplayParser.parse(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"README.md\"}}}}")
+        .orElseThrow();
+    assertEquals("tool.started", event.type());
+    assertEquals("call_1", event.callId());
+    assertEquals("Read", event.tool());
+    assertEquals("README.md", event.path());
+  }
+
+  @Test
+  void qoderAssistantThinkingBecomesThinkingEvent() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"先看代码\"}]}}")
+            .orElseThrow();
+    assertEquals("thinking", event.type());
+    assertEquals("先看代码", event.text());
+  }
+
+  @Test
+  void streamEventThinkingDeltaBecomesThinkingEvent() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先看\"}}}")
+            .orElseThrow();
+    assertEquals("thinking", event.type());
+    assertEquals("先看", event.text());
+    assertFalse(event.complete());
+  }
+
+  @Test
+  void streamEventTextDeltaBecomesAssistantEvent() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}}")
+            .orElseThrow();
+    assertEquals("assistant", event.type());
+    assertEquals("你好", event.text());
+    assertFalse(event.complete());
+  }
+
+  @Test
+  void streamEventMessageStopClosesThought() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}")
+            .orElseThrow();
+    assertEquals("thinking", event.type());
+    assertTrue(event.complete());
+  }
+
+  @Test
+  void streamEventInputJsonDeltaIsIgnored() {
+    assertTrue(
+        ChatDisplayParser.parse(
+                "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}")
+            .isEmpty());
+  }
+
+  @Test
+  void unhandledStreamEventIsDroppedNotStderr() {
+    assertTrue(
+        ChatDisplayParser.parse(
+                "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}}")
+            .isEmpty());
+  }
+
+  @Test
+  void qoderAssistantToolUseBecomesToolStarted() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/Auth.java\",\"offset\":10,\"limit\":20}}]}}")
+            .orElseThrow();
+    assertEquals("tool.started", event.type());
+    assertEquals("call_1", event.callId());
+    assertEquals("Read", event.tool());
+    assertEquals("src/Auth.java", event.path());
+    assertEquals(10, event.toCard().get("startLine"));
+    assertEquals(29, event.toCard().get("endLine"));
+  }
+
+  @Test
+  void qoderUserToolResultBecomesToolCompleted() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"file body here\",\"tool_use_result\":{\"exitCode\":0}}]}}")
+            .orElseThrow();
+    assertEquals("tool.completed", event.type());
+    assertEquals("call_1", event.callId());
+    assertEquals("file body here", event.text());
+    assertEquals(0, event.toCard().get("exitCode"));
+  }
+
+  @Test
+  void qoderBashToolDescriptionUsesCommand() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\",\"description\":\"list files\"}}]}}")
+            .orElseThrow();
+    assertEquals("Bash", event.tool());
+    assertEquals("list files", event.text());
+  }
+
+  @Test
+  void qoderToolResultClipsLongContent() {
+    String longContent = "a".repeat(500);
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_3\",\"content\":\"" + longContent + "\"}]}}")
+            .orElseThrow();
+    assertTrue(event.text().endsWith("…"));
+    assertTrue(event.text().length() < longContent.length());
+  }
+
+  @Test
   void ignoresMalformedUnknownAndResult() {
     assertTrue(ChatDisplayParser.parse("not-json").isEmpty());
     assertTrue(ChatDisplayParser.parse("{\"type\":\"nope\"}").isEmpty());
     assertTrue(ChatDisplayParser.parse("{\"type\":\"result\",\"subtype\":\"success\"}").isEmpty());
-    assertTrue(ChatDisplayParser.parse("{\"type\":\"system\",\"subtype\":\"init\"}").isEmpty());
+    ChatDisplayEvent init =
+        ChatDisplayParser.parse("{\"type\":\"system\",\"subtype\":\"init\"}").orElseThrow();
+    assertEquals("activity", init.type());
+    assertEquals("Starting agent…", init.text());
   }
 
   @Test

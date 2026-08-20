@@ -1,9 +1,10 @@
 export const DEFAULT_TERM_HEIGHT = 220;
 export const MIN_TERM_HEIGHT = 96;
 
-export function shellPtyQuery(loopId: string, termId: string, dir = ""): string {
+export function shellPtyQuery(loopId: string, termId: string, dir = "", cwd = ""): string {
   const q = new URLSearchParams({ loopId, target: "shell", termId });
   if (dir) q.set("dir", dir);
+  if (cwd) q.set("cwd", cwd);
   return q.toString();
 }
 
@@ -24,10 +25,11 @@ export function resolveTermPasteTarget(
   ids: string[],
   active: string,
   dirs: Record<string, string> = {},
+  cwd = "",
 ): { ids: string[]; active: string; key: string } {
   const nextIds = ids.length ? ids : ["1"];
   const id = nextIds.includes(active) ? active : nextIds[0];
-  return { ids: nextIds, active: id, key: shellPtyQuery(loopId, id, dirs[id] || "") };
+  return { ids: nextIds, active: id, key: shellPtyQuery(loopId, id, dirs[id] || "", cwd) };
 }
 
 type PasteFn = (text: string) => boolean | void;

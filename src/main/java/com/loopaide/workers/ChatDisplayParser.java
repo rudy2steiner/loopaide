@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -15,9 +16,15 @@ public final class ChatDisplayParser {
   private ChatDisplayParser() {}
 
   public static Optional<ChatDisplayEvent> parse(String line) {
-    Optional<ChatDisplayEvent> parsed = Json.object(line).flatMap(ChatDisplayParser::parse);
-    if (parsed.isPresent()) {
-      return parsed;
+    Optional<JsonNode> node = Json.object(line);
+    if (node.isPresent()) {
+      Optional<ChatDisplayEvent> parsed = parse(node.get());
+      if (parsed.isPresent()) {
+        return parsed;
+      }
+      if ("stream_event".equals(node.get().path("type").asText(""))) {
+        return Optional.empty();
+      }
     }
     return CliStderr.message(line)
         .map(msg -> new ChatDisplayEvent("assistant", null, null, null, null, msg));
@@ -51,7 +58,7 @@ public final class ChatDisplayParser {
         continue;
       }
       Optional<ChatDisplayEvent> event = parse(line);
-      if (event.isEmpty() || "assistant".equals(event.get().type())) {
+      if (event.isEmpty() || "assistant".equals(event.get().type()) || "thinking".equals(event.get().type())) {
         continue;
       }
       if (event.get().skippedAsk()) {
@@ -126,8 +133,34 @@ public final class ChatDisplayParser {
 
   private static Optional<ChatDisplayEvent> parse(JsonNode node) {
     String type = node.path("type").asText("");
+    if ("stream_event".equals(type)) {
+      return streamEvent(node.path("event"));
+    }
+    if ("system".equals(type)) {
+      String subtype = node.path("subtype").asText("");
+      if ("init".equals(subtype)) {
+        return Optional.of(new ChatDisplayEvent("activity", null, null, null, null, "Starting agent…"));
+      }
+      return Optional.empty();
+    }
     if ("assistant".equals(type)) {
+      Optional<ChatDisplayEvent> qoder = qoderAssistant(node);
+      if (qoder.isPresent()) {
+        return qoder;
+      }
       return assistantDelta(node);
+    }
+    if ("user".equals(type)) {
+      Optional<ChatDisplayEvent> qoder = qoderUser(node);
+      if (qoder.isPresent()) {
+        return qoder;
+      }
+    }
+    if ("thinking".equals(type)) {
+      return thinkingDelta(node);
+    }
+    if ("item.started".equals(type) || "item.completed".equals(type) || "item.updated".equals(type)) {
+      return codexItem(node, type);
     }
     if ("retry".equals(type) || ("connection".equals(type) && "reconnecting".equals(node.path("subtype").asText("")))) {
       return Optional.of(new ChatDisplayEvent("retry", null, null, null, null, null));
@@ -139,6 +172,242 @@ public final class ChatDisplayParser {
       return interactionQuery(node);
     }
     return Optional.empty();
+  }
+
+  /** Maps Codex exec --json item lifecycle events onto the shared display model. */
+  private static Optional<ChatDisplayEvent> codexItem(JsonNode node, String envelopeType) {
+    JsonNode item = node.path("item");
+    if (!item.isObject()) return Optional.empty();
+    String itemType = item.path("type").asText("");
+    String id = firstText(item, "id");
+    boolean completed = "item.completed".equals(envelopeType);
+    if ("agent_message".equals(itemType)) {
+      String text = firstText(item, "text");
+      return text == null || text.isBlank()
+          ? Optional.empty()
+          : Optional.of(new ChatDisplayEvent("assistant", id, null, null, null, text,
+              completed ? Map.of("complete", true) : null));
+    }
+    if ("reasoning".equals(itemType)) {
+      String text = firstText(item, "text", "summary");
+      return text == null || text.isBlank()
+          ? Optional.empty()
+          : Optional.of(new ChatDisplayEvent("thinking", id, null, null, null, text));
+    }
+    if ("command_execution".equals(itemType) || "mcp_tool_call".equals(itemType)) {
+      String command = firstText(item, "command", "name", "server", "tool");
+      String output = firstText(item, "aggregated_output", "output", "result");
+      String text = completed && output != null && !output.isBlank() ? clip(output) : command;
+      String tool = "command_execution".equals(itemType) ? "Bash" : firstText(item, "name", "tool");
+      String eventType = completed ? "tool.completed" : "tool.started";
+      return Optional.of(new ChatDisplayEvent(eventType, id, tool, null, null, text));
+    }
+    if ("file_change".equals(itemType) || "file_edit".equals(itemType)) {
+      String path = firstText(item, "path", "file_path");
+      String text = firstText(item, "description", "text");
+      return Optional.of(new ChatDisplayEvent(
+          completed ? "tool.completed" : "tool.started", id, "Edit", path, null, text));
+    }
+    return Optional.empty();
+  }
+
+  private static Optional<ChatDisplayEvent> qoderAssistant(JsonNode node) {
+    JsonNode message = node.path("message");
+    if (!message.isObject() || !"assistant".equals(message.path("role").asText(""))) {
+      return Optional.empty();
+    }
+    JsonNode content = message.path("content");
+    if (!content.isArray()) {
+      return Optional.empty();
+    }
+    ChatDisplayEvent chosen = null;
+    for (JsonNode block : content) {
+      String blockType = block.path("type").asText("");
+      if ("tool_use".equals(blockType)) {
+        String id = Json.field(block, "id");
+        String name = Json.field(block, "name");
+        JsonNode input = block.path("input");
+        String path = qoderPath(input);
+        String text = qoderToolDescription(name, input);
+        Map<String, Object> extra = qoderToolExtra(name, input);
+        chosen = new ChatDisplayEvent("tool.started", id, name, path, null, text, extra);
+      } else if ("text".equals(blockType)) {
+        String text = Json.field(block, "text");
+        if (text != null && !text.isBlank() && chosen == null) {
+          chosen = new ChatDisplayEvent("assistant", null, null, null, null, text);
+        }
+      } else if ("thinking".equals(blockType)) {
+        String thinking = Json.field(block, "thinking");
+        if (thinking != null && !thinking.isBlank() && chosen == null) {
+          chosen = new ChatDisplayEvent("thinking", null, null, null, null, thinking);
+        }
+      }
+    }
+    return Optional.ofNullable(chosen);
+  }
+
+  private static Optional<ChatDisplayEvent> qoderUser(JsonNode node) {
+    JsonNode message = node.path("message");
+    if (!message.isObject() || !"user".equals(message.path("role").asText(""))) {
+      return Optional.empty();
+    }
+    JsonNode content = message.path("content");
+    if (!content.isArray()) {
+      return Optional.empty();
+    }
+    for (JsonNode block : content) {
+      if ("tool_result".equals(block.path("type").asText(""))) {
+        String callId = Json.field(block, "tool_use_id");
+        String text = clip(Json.text(block.get("content")));
+        Map<String, Object> extra = new LinkedHashMap<>();
+        Integer exitCode = firstNumber(block.path("tool_use_result"), "exitCode", "exit_code");
+        if (exitCode != null) {
+          extra.put("exitCode", exitCode);
+        }
+        return Optional.of(new ChatDisplayEvent("tool.completed", callId, null, null, null, text, extra.isEmpty() ? null : extra));
+      }
+    }
+    return Optional.empty();
+  }
+
+  private static Optional<ChatDisplayEvent> streamEvent(JsonNode event) {
+    String eventType = event.path("type").asText("");
+    if ("content_block_start".equals(eventType)) {
+      JsonNode block = event.path("content_block");
+      if ("tool_use".equals(block.path("type").asText(""))) {
+        String id = firstText(block, "id");
+        String name = firstText(block, "name");
+        JsonNode input = block.path("input");
+        String path = firstText(input, "path", "file_path");
+        return Optional.of(new ChatDisplayEvent("tool.started", id, name, path, null, name));
+      }
+    }
+    if ("content_block_delta".equals(eventType)) {
+      JsonNode delta = event.path("delta");
+      String deltaType = delta.path("type").asText("");
+      if ("thinking_delta".equals(deltaType)) {
+        String thinking = Json.field(delta, "thinking");
+        if (thinking != null && !thinking.isBlank()) {
+          return Optional.of(new ChatDisplayEvent("thinking", null, null, null, null, thinking));
+        }
+      }
+      if ("text_delta".equals(deltaType)) {
+        String text = Json.field(delta, "text");
+        if (text != null && !text.isBlank()) {
+          return Optional.of(new ChatDisplayEvent("assistant", null, null, null, null, text));
+        }
+      }
+      if ("input_json_delta".equals(deltaType)) {
+        return Optional.empty();
+      }
+      return Optional.empty();
+    }
+    if ("message_stop".equals(eventType)) {
+      Map<String, Object> extra = new LinkedHashMap<>();
+      extra.put("complete", true);
+      return Optional.of(new ChatDisplayEvent("thinking", null, null, null, null, null, extra));
+    }
+    return Optional.empty();
+  }
+
+  private static String qoderPath(JsonNode input) {
+    if (input == null || !input.isObject()) {
+      return null;
+    }
+    return firstText(input, "file_path", "path", "target");
+  }
+
+  private static String qoderToolDescription(String tool, JsonNode input) {
+    if (input == null || !input.isObject()) {
+      return tool;
+    }
+    String description = firstText(input, "description", "command", "query", "pattern");
+    if (description != null) {
+      return description;
+    }
+    String path = qoderPath(input);
+    if (path != null) {
+      return path;
+    }
+    return tool;
+  }
+
+  private static Map<String, Object> qoderToolExtra(String tool, JsonNode input) {
+    if (tool == null || input == null || !input.isObject()) {
+      return null;
+    }
+    return mergeExtra(
+        mergeExtra(qoderReadRangeExtra(tool, input), qoderEditExtra(tool, input)),
+        qoderAskQuestionExtra(tool, input));
+  }
+
+  private static Map<String, Object> qoderReadRangeExtra(String tool, JsonNode input) {
+    if (tool == null || !tool.toLowerCase(Locale.ROOT).contains("read") || input == null || !input.isObject()) {
+      return null;
+    }
+    Integer start = firstNumber(input, "offset", "start_line", "startLine");
+    Integer end = firstNumber(input, "end_line", "endLine");
+    Integer limit = firstNumber(input, "limit");
+    if (start != null && end == null && limit != null && limit > 0) {
+      end = start + limit - 1;
+    }
+    if (start == null && end == null) {
+      return null;
+    }
+    Map<String, Object> extra = new LinkedHashMap<>();
+    if (start != null) {
+      extra.put("startLine", start);
+    }
+    if (end != null) {
+      extra.put("endLine", end);
+    }
+    return extra;
+  }
+
+  private static Map<String, Object> qoderEditExtra(String tool, JsonNode input) {
+    if (tool == null || input == null || !input.isObject()) {
+      return null;
+    }
+    String t = tool.toLowerCase(Locale.ROOT);
+    if (!t.contains("edit") && !t.contains("strreplace")) {
+      return null;
+    }
+    String oldString = firstText(input, "old_string", "oldString");
+    String newString = firstText(input, "new_string", "newString");
+    if (oldString == null && newString == null) {
+      return null;
+    }
+    Map<String, Object> extra = new LinkedHashMap<>();
+    if (oldString != null) {
+      extra.put("oldString", clipEdit(oldString));
+    }
+    if (newString != null) {
+      extra.put("newString", clipEdit(newString));
+    }
+    return extra;
+  }
+
+  private static Map<String, Object> qoderAskQuestionExtra(String tool, JsonNode input) {
+    if (!askQuestionTool(tool)) {
+      return null;
+    }
+    return askQuestionExtra(tool, input, null);
+  }
+
+  private static Optional<ChatDisplayEvent> thinkingDelta(JsonNode node) {
+    if (!node.hasNonNull("timestamp_ms")) {
+      return Optional.empty();
+    }
+    if ("completed".equals(node.path("subtype").asText(""))) {
+      Map<String, Object> extra = new LinkedHashMap<>();
+      extra.put("complete", true);
+      return Optional.of(new ChatDisplayEvent("thinking", null, null, null, null, null, extra));
+    }
+    String text = node.path("text").asText("");
+    if (text.isBlank()) {
+      return Optional.empty();
+    }
+    return Optional.of(new ChatDisplayEvent("thinking", null, null, null, null, text));
   }
 
   private static Optional<ChatDisplayEvent> assistantDelta(JsonNode node) {
@@ -190,11 +459,92 @@ public final class ChatDisplayParser {
             text = prompt;
           }
         }
-        extra = askQuestionExtra(tool, args, body);
+        extra =
+            mergeExtra(
+                mergeExtra(askQuestionExtra(tool, args, body), readRangeExtra(tool, args)),
+                editSnippetExtra(tool, args));
         break;
       }
     }
     return Optional.of(new ChatDisplayEvent(type, callId, tool, path, totalLines, text, extra));
+  }
+
+  private static Map<String, Object> editSnippetExtra(String tool, JsonNode args) {
+    if (tool == null || args == null || !args.isObject()) {
+      return null;
+    }
+    String t = tool.toLowerCase();
+    if (!t.contains("edit") && !t.contains("strreplace")) {
+      return null;
+    }
+    String oldString = firstText(args, "old_string", "oldString");
+    String newString = firstText(args, "new_string", "newString");
+    if (oldString == null && newString == null) {
+      return null;
+    }
+    Map<String, Object> extra = new LinkedHashMap<>();
+    if (oldString != null) {
+      extra.put("oldString", clipEdit(oldString));
+    }
+    if (newString != null) {
+      extra.put("newString", clipEdit(newString));
+    }
+    return extra;
+  }
+
+  private static String clipEdit(String text) {
+    if (text.length() <= 8000) {
+      return text;
+    }
+    return text.substring(0, 8000) + "…";
+  }
+
+  private static Map<String, Object> readRangeExtra(String tool, JsonNode args) {
+    if (tool == null || !tool.toLowerCase().contains("read") || args == null || !args.isObject()) {
+      return null;
+    }
+    Integer start = firstNumber(args, "offset", "startLine", "start_line");
+    Integer end = firstNumber(args, "endLine", "end_line");
+    Integer limit = firstNumber(args, "limit");
+    if (start != null && end == null && limit != null && limit > 0) {
+      end = start + limit - 1;
+    }
+    if (start == null && end == null) {
+      return null;
+    }
+    Map<String, Object> extra = new LinkedHashMap<>();
+    if (start != null) {
+      extra.put("startLine", start);
+    }
+    if (end != null) {
+      extra.put("endLine", end);
+    }
+    return extra;
+  }
+
+  private static Map<String, Object> mergeExtra(Map<String, Object> left, Map<String, Object> right) {
+    if (left == null || left.isEmpty()) {
+      return right;
+    }
+    if (right == null || right.isEmpty()) {
+      return left;
+    }
+    Map<String, Object> out = new LinkedHashMap<>(left);
+    out.putAll(right);
+    return out;
+  }
+
+  private static Integer firstNumber(JsonNode node, String... keys) {
+    if (node == null || node.isMissingNode() || node.isNull()) {
+      return null;
+    }
+    for (String key : keys) {
+      JsonNode value = node.path(key);
+      if (value.isNumber()) {
+        return value.asInt();
+      }
+    }
+    return null;
   }
 
   private static String toolName(String key) {

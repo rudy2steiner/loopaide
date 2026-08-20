@@ -99,6 +99,7 @@ export type DirectorySnapshot = {
   parent: string;
   directories: DirectoryEntry[];
 };
+export type DirectoryPick = { path: string; cancelled: boolean };
 
 export type ChangeFile = { path: string; status?: string };
 export type AskOption = { id?: string; label?: string };
@@ -115,11 +116,16 @@ export type ToolCard = {
   tool?: string;
   path?: string;
   totalLines?: number;
+  startLine?: number;
+  endLine?: number;
   text?: string;
   activity?: string;
   title?: string;
   questions?: AskQuestion[];
   skipped?: boolean;
+  oldString?: string;
+  newString?: string;
+  durationMs?: number;
 };
 
 export type LogEvent = ToolCard & {
@@ -211,6 +217,14 @@ export async function getDirectories(path = ""): Promise<DirectorySnapshot> {
   };
 }
 
+export async function pickDirectory(path = ""): Promise<DirectoryPick> {
+  const body = (await postJson("/api/directories/pick", { path })) as Partial<DirectoryPick> | undefined;
+  return {
+    path: typeof body?.path === "string" ? body.path : "",
+    cancelled: body?.cancelled === true,
+  };
+}
+
 function textFromBody(body: unknown): string {
   if (typeof body === "string") return body;
   if (body && typeof body === "object") {
@@ -239,6 +253,7 @@ export type WorkspaceScope = {
 
 export type SessionInfo = {
   workerId: string;
+  pending?: string;
   kind: string;
   cwd: string;
   createdAt?: string;
@@ -261,6 +276,7 @@ function applyWorkspaceScope(q: URLSearchParams, scope?: WorkspaceScope): void {
 function asSession(row: Record<string, unknown>): SessionInfo {
   return {
     workerId: typeof row.workerId === "string" ? row.workerId : "",
+    pending: typeof row.pending === "string" ? row.pending : undefined,
     kind: typeof row.kind === "string" ? row.kind : "",
     cwd: typeof row.cwd === "string" ? row.cwd : "",
     createdAt: typeof row.createdAt === "string" ? row.createdAt : undefined,
@@ -579,6 +595,7 @@ function parseToolCard(data: string): ToolCard | null {
 
 export type ChatStreamHandlers = {
   onDelta?: (text: string, id?: string) => void;
+  onThinking?: (text: string, id?: string) => void;
   onTool?: (card: ToolCard) => void;
   onActivity?: (text: string) => void;
   onUser?: (text: string, id?: string) => void;
@@ -615,6 +632,11 @@ function dispatchSse(event: string, data: string, handlers: ChatStreamHandlers):
     if (text) handlers.onUser?.(text, sseId(data));
     return;
   }
+  if (event === "thinking") {
+    const text = sseText(data);
+    if (text) handlers.onThinking?.(text, sseId(data));
+    return;
+  }
   if (event === "delta" || event === "assistant" || event === "message") {
     const text = sseText(data);
     if (text) handlers.onDelta?.(text, sseId(data));
@@ -631,6 +653,7 @@ export async function sendChat(
       extra?.onDelta?.(text, id);
       onChunk(text);
     },
+    onThinking: extra?.onThinking,
     onTool: extra?.onTool,
     onActivity: extra?.onActivity,
     onUser: extra?.onUser,
@@ -698,7 +721,7 @@ export async function sendChat(
 }
 
 export type LogStreamHandlers = ChatStreamHandlers & {
-  onUser?: (text: string) => void;
+  onUser?: (text: string, id?: string) => void;
   onResult?: (text: string) => void;
   onError?: (err: Error) => void;
 };
@@ -713,6 +736,10 @@ export function openLogStream(query: LogsQuery, handlers: LogStreamHandlers): ()
   es.addEventListener("assistant", (e) => {
     const text = sseText(e.data);
     if (text) handlers.onDelta?.(text, sseId(e.data));
+  });
+  es.addEventListener("thinking", (e) => {
+    const text = sseText(e.data);
+    if (text) handlers.onThinking?.(text, sseId(e.data));
   });
   es.addEventListener("tool", (e) => {
     const card = parseToolCard(e.data);
@@ -751,10 +778,10 @@ export async function getAgents(): Promise<AgentsSnapshot> {
   };
 }
 
-export async function getModels(): Promise<{ id: string; label: string }[]> {
+export async function getModels(): Promise<{ id: string; label: string; kind?: string }[]> {
   const res = await request("/api/models");
   if (!res.ok) return [];
-  const body = (await res.json()) as { models?: { id: string; label: string }[] };
+  const body = (await res.json()) as { models?: { id: string; label: string; kind?: string }[] };
   return Array.isArray(body.models) ? body.models : [];
 }
 
