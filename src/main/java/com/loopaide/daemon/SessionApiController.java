@@ -59,8 +59,7 @@ public class SessionApiController {
   @PostMapping("/api/sessions/delete")
   public Map<String, Object> delete(@RequestBody(required = false) Map<String, Object> body) {
     String workerId = require(str(body, "workerId"), "请提供 workerId");
-    runner.stop(workerId);
-    sessions.delete(workerId);
+    runner.deleteSession(workerId);
     Map<String, Object> out = new LinkedHashMap<>();
     out.put("workerId", workerId);
     out.put("deleted", true);

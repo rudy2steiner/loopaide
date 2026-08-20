@@ -237,6 +237,34 @@ class ChatDisplayParserTest {
   }
 
   @Test
+  void codexAppServerAgentMessageDeltaUsesItemIdAsTheAssistantSegmentIdentity() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thread-1\",\"turnId\":\"turn-1\",\"itemId\":\"message-1\",\"delta\":\"Hello\"}}")
+            .orElseThrow();
+
+    assertEquals("assistant", event.type());
+    assertEquals("message-1", event.callId());
+    assertEquals("Hello", event.text());
+    assertFalse(event.complete());
+  }
+
+  @Test
+  void codexAppServerPreservesWhitespaceOnlyAssistantAndReasoningDeltas() {
+    ChatDisplayEvent assistant =
+        ChatDisplayParser.parse(
+                "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thread-1\",\"turnId\":\"turn-1\",\"itemId\":\"message-1\",\"delta\":\" \"}}")
+            .orElseThrow();
+    ChatDisplayEvent reasoning =
+        ChatDisplayParser.parse(
+                "{\"method\":\"item/reasoning/textDelta\",\"params\":{\"threadId\":\"thread-1\",\"turnId\":\"turn-1\",\"itemId\":\"reasoning-1\",\"contentIndex\":0,\"delta\":\"\\n\"}}")
+            .orElseThrow();
+
+    assertEquals(" ", assistant.text());
+    assertEquals("\n", reasoning.text());
+  }
+
+  @Test
   void qoderStreamToolUseStartsToolCard() {
     ChatDisplayEvent event = ChatDisplayParser.parse(
             "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"README.md\"}}}}")
@@ -245,6 +273,20 @@ class ChatDisplayParserTest {
     assertEquals("call_1", event.callId());
     assertEquals("Read", event.tool());
     assertEquals("README.md", event.path());
+  }
+
+  @Test
+  void qoderTaskProgressBecomesAnAgentProgressCardWithParentMetadata() {
+    ChatDisplayEvent event = ChatDisplayParser.parse(
+            "{\"type\":\"system\",\"task_id\":\"task-1\",\"tool_use_id\":\"call-agent\",\"description\":\"Read ChatDisplayParser.java\",\"last_tool_name\":\"Read\",\"subagent_type\":\"Explore\",\"subtype\":\"task_progress\"}")
+        .orElseThrow();
+    assertEquals("agent.progress", event.type());
+    assertEquals("call-agent", event.callId());
+    assertEquals("Agent", event.tool());
+    assertEquals("Read ChatDisplayParser.java", event.text());
+    assertEquals("task-1", event.extra().get("taskId"));
+    assertEquals("Explore", event.extra().get("subagentType"));
+    assertEquals("Read", event.extra().get("lastToolName"));
   }
 
   @Test
@@ -309,7 +351,7 @@ class ChatDisplayParserTest {
   void qoderAssistantToolUseBecomesToolStarted() {
     ChatDisplayEvent event =
         ChatDisplayParser.parse(
-                "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/Auth.java\",\"offset\":10,\"limit\":20}}]}}")
+                "{\"type\":\"assistant\",\"parent_tool_use_id\":\"agent-1\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/Auth.java\",\"offset\":10,\"limit\":20}}]}}")
             .orElseThrow();
     assertEquals("tool.started", event.type());
     assertEquals("call_1", event.callId());
@@ -317,6 +359,7 @@ class ChatDisplayParserTest {
     assertEquals("src/Auth.java", event.path());
     assertEquals(10, event.toCard().get("startLine"));
     assertEquals(29, event.toCard().get("endLine"));
+    assertEquals("agent-1", event.extra().get("parentToolUseId"));
   }
 
   @Test
@@ -469,5 +512,18 @@ class ChatDisplayParserTest {
     assertEquals("askQuestion", event.tool());
     assertTrue(event.skippedAsk());
     assertEquals(true, event.toCard().get("skipped"));
+  }
+
+  @Test
+  void appServerTurnFailedRendersNestedTurnError() {
+    ChatDisplayEvent event =
+        ChatDisplayParser.parse(
+                "{\"method\":\"turn/failed\",\"params\":{\"turnId\":\"turn-1\",\"turn\":{\"error\":{\"message\":\"turn failed\"}}}}")
+            .orElseThrow();
+
+    assertEquals("tool.completed", event.type());
+    assertEquals("turn-1:error", event.callId());
+    assertEquals("Error", event.tool());
+    assertEquals("turn failed", event.text());
   }
 }

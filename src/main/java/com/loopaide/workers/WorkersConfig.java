@@ -11,13 +11,17 @@ public final class WorkersConfig {
   private final StreamReader streamReader;
 
   public WorkersConfig(Store store) {
-    this(store, new StreamReader(store));
+    this(store, new StreamReader(store), new CodexClientManager());
+  }
+
+  public WorkersConfig(Store store, StreamReader streamReader) {
+    this(store, streamReader, new CodexClientManager());
   }
 
   @Autowired
-  public WorkersConfig(Store store, StreamReader streamReader) {
+  public WorkersConfig(Store store, StreamReader streamReader, CodexClientManager clientManager) {
     CursorSubAgent cursor = new CursorSubAgent();
-    CodexSubAgent codex = new CodexSubAgent();
+    CodexSubAgent codex = new CodexSubAgent(clientManager);
     QoderCliSubAgent qodercli = new QoderCliSubAgent();
     this.streamReader = streamReader;
     this.subAgents = new SubAgentRegistry();

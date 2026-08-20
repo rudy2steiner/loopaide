@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -57,6 +58,7 @@ public class SessionChatRunner {
   private final ConcurrentHashMap<String, PersistentSession> persistent = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, ReentrantLock> persistentLocks = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Composer> composers = new ConcurrentHashMap<>();
+  private final Set<String> deletingSessions = ConcurrentHashMap.newKeySet();
   private final CopyOnWriteArrayList<DisplayListener> displayListeners = new CopyOnWriteArrayList<>();
 
   public SessionChatRunner(SessionStore sessions, SubAgentRegistry subs) {
@@ -127,7 +129,11 @@ public class SessionChatRunner {
     SubAgent agent = subs.get(rec.kind());
     stopLive(rec);
     if (agent.supportsPersistentSession()) {
-      return chatPersistent(message, rec, agent, composer, liveEvents);
+      try {
+        return chatPersistent(message, rec, agent, composer, liveEvents);
+      } catch (PersistentSessionStartupException failure) {
+        log.warn("Codex app-server 启动失败，改用单次 exec 会话: {}", failure.getCause().getMessage());
+      }
     }
     return chatOneShot(message, rec, agent, composer, liveEvents);
   }
@@ -167,7 +173,8 @@ public class SessionChatRunner {
     lock.lock();
     try {
       PersistentSession session = persistentSession(rec, agent, composer);
-      LiveTurn turn = new LiveTurn(rec);
+      SessionRecord activeRec = bindPersistentSession(rec, session);
+      LiveTurn turn = new LiveTurn(activeRec);
       register(turn);
       try {
         session.send(message);
@@ -217,11 +224,26 @@ public class SessionChatRunner {
     }
     Path dir = Path.of(rec.cwd() == null || rec.cwd().isBlank() ? defaultCwd(null) : rec.cwd());
     try {
-      PersistentSession next = agent.createPersistentSession(new WorkerTypes.PersistentSessionRequest(dir, composer.model));
+      PersistentSession next =
+          agent.createPersistentSession(
+              new WorkerTypes.PersistentSessionRequest(
+                  dir, composer.model, nativeId(rec), composer.mode));
+      if (isDeleting(rec)) {
+        closeQuietly(next);
+        throw new SessionDeletingException(ref);
+      }
+      beforePersistentSessionRegistration(rec);
       persistent.put(ref, next);
+      if (isDeleting(rec)) {
+        persistent.remove(ref, next);
+        closeQuietly(next);
+        throw new SessionDeletingIOException(ref);
+      }
       return next;
+    } catch (SessionDeletingIOException e) {
+      throw new SessionDeletingException(ref, e);
     } catch (IOException e) {
-      throw new IllegalArgumentException("创建持久会话失败", e);
+      throw new PersistentSessionStartupException(e);
     }
   }
 
@@ -230,14 +252,55 @@ public class SessionChatRunner {
       throw new IllegalArgumentException("请提供 workerId");
     }
     LiveTurn turn = findLive(workerId);
-    if (turn != null && turn.process != null) {
-      turn.process.destroyForcibly();
+    if (turn != null) {
+      if (turn.process != null) {
+        turn.process.destroyForcibly();
+      } else {
+        interruptPersistentSession(turn.rec);
+      }
       return;
     }
     SessionRecord rec = sessions.find(workerId);
     if (rec != null) {
       stopLive(rec);
       closePersistentSession(rec);
+    }
+  }
+
+  public void deleteSession(String workerId) {
+    if (workerId == null || workerId.isBlank()) {
+      throw new IllegalArgumentException("请提供 workerId");
+    }
+    SessionRecord rec = sessions.find(workerId);
+    if (rec == null) {
+      sessions.delete(workerId);
+      return;
+    }
+    ReentrantLock lock = persistentLock(rec);
+    Set<String> deletingAliases = sessionAliases(workerId, rec);
+    deletingSessions.addAll(deletingAliases);
+    afterSessionDeletionMarked(rec);
+    try {
+      LiveTurn turn = findLive(workerId);
+      if (turn != null && turn.process != null) {
+        stopLive(rec);
+      } else {
+        closePersistentSessions(deletingAliases);
+      }
+      lock.lock();
+      try {
+        SessionRecord latest = latestSession(workerId, rec);
+        Set<String> aliases = sessionAliases(workerId, rec, latest);
+        deletingAliases.addAll(aliases);
+        deletingSessions.addAll(aliases);
+        closePersistentSessions(aliases);
+        sessions.delete(workerId);
+        removeSessionState(aliases);
+      } finally {
+        lock.unlock();
+      }
+    } finally {
+      deletingSessions.removeAll(deletingAliases);
     }
   }
 
@@ -508,7 +571,8 @@ public class SessionChatRunner {
       }
       return event.withId(turn.ensureThinkingId());
     }
-    if (event.type() == null || !event.type().startsWith("tool")) {
+    boolean agentLifecycle = event.type() != null && event.type().startsWith("agent.");
+    if (event.type() == null || (!event.type().startsWith("tool") && !agentLifecycle)) {
       return event;
     }
     persistAssistantBeforeTool(turn);
@@ -570,8 +634,42 @@ public class SessionChatRunner {
     }
   }
 
+  private SessionRecord bindPersistentSession(SessionRecord rec, PersistentSession session) {
+    String nativeId = session.nativeSessionId();
+    if (nativeId == null
+        || nativeId.isBlank()
+        || rec.pending() == null
+        || rec.pending().isBlank()
+        || (rec.workerId() != null && !rec.workerId().isBlank())) {
+      return rec;
+    }
+    String oldRef = SessionStore.refOf(rec);
+    SessionRecord bound = sessions.bind(rec.pending(), nativeId);
+    rekeyPersistentSession(oldRef, bound);
+    rekeyPersistentLock(oldRef, bound);
+    return bound;
+  }
+
+  private void interruptPersistentSession(SessionRecord rec) {
+    PersistentSession session = persistent.get(SessionStore.refOf(rec));
+    if (session == null && rec.workerId() != null && !rec.workerId().isBlank()) {
+      session = persistent.get(rec.workerId());
+    }
+    if (session == null && rec.pending() != null && !rec.pending().isBlank()) {
+      session = persistent.get(rec.pending());
+    }
+    if (session == null) {
+      return;
+    }
+    try {
+      session.interrupt();
+    } catch (IOException e) {
+      log.warn("无法中断持久会话 {}", SessionStore.refOf(rec), e);
+    }
+  }
+
   private void rekeyPersistentSession(String oldRef, SessionRecord bound) {
-    PersistentSession session = persistent.get(oldRef);
+    PersistentSession session = persistent.remove(oldRef);
     if (session == null) {
       return;
     }
@@ -582,7 +680,7 @@ public class SessionChatRunner {
   }
 
   private void rekeyPersistentLock(String oldRef, SessionRecord bound) {
-    ReentrantLock lock = persistentLocks.get(oldRef);
+    ReentrantLock lock = persistentLocks.remove(oldRef);
     if (lock == null) {
       return;
     }
@@ -602,6 +700,81 @@ public class SessionChatRunner {
       session = persistent.remove(rec.pending());
     }
     closeQuietly(session);
+  }
+
+  private SessionRecord latestSession(String originalRef, SessionRecord original) {
+    SessionRecord latest = sessions.find(originalRef);
+    if (latest == null && original.workerId() != null && !original.workerId().isBlank()) {
+      latest = sessions.find(original.workerId());
+    }
+    if (latest == null && original.pending() != null && !original.pending().isBlank()) {
+      latest = sessions.find(original.pending());
+    }
+    return latest == null ? original : latest;
+  }
+
+  private static Set<String> sessionAliases(String originalRef, SessionRecord... records) {
+    Set<String> aliases = new LinkedHashSet<>();
+    addAlias(aliases, originalRef);
+    for (SessionRecord rec : records) {
+      if (rec == null) {
+        continue;
+      }
+      addAlias(aliases, SessionStore.refOf(rec));
+      addAlias(aliases, rec.workerId());
+      addAlias(aliases, rec.pending());
+      addAlias(aliases, nativeId(rec));
+    }
+    return aliases;
+  }
+
+  private static void addAlias(Set<String> aliases, String alias) {
+    if (alias != null && !alias.isBlank()) {
+      aliases.add(alias);
+    }
+  }
+
+  private void closePersistentSessions(Set<String> aliases) {
+    Set<PersistentSession> removed = ConcurrentHashMap.newKeySet();
+    for (String alias : aliases) {
+      PersistentSession session = persistent.remove(alias);
+      if (session != null) {
+        removed.add(session);
+      }
+    }
+    removed.forEach(SessionChatRunner::closeQuietly);
+  }
+
+  private boolean isDeleting(SessionRecord rec) {
+    for (String alias : sessionAliases("", rec)) {
+      if (deletingSessions.contains(alias)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void beforePersistentSessionRegistration(SessionRecord rec) {}
+
+  void afterSessionDeletionMarked(SessionRecord rec) {}
+
+  private void removeSessionState(Set<String> aliases) {
+    for (String alias : aliases) {
+      persistent.remove(alias);
+      persistentLocks.remove(alias);
+      composers.remove(alias);
+    }
+    live.entrySet().removeIf(
+        entry -> aliases.contains(entry.getKey()) || intersects(entry.getValue().aliases, aliases));
+  }
+
+  private static boolean intersects(Set<String> left, Set<String> right) {
+    for (String alias : left) {
+      if (right.contains(alias)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private void register(LiveTurn turn) {
@@ -682,6 +855,28 @@ public class SessionChatRunner {
 
   private record Composer(String mode, String model) {
     static final Composer EMPTY = new Composer(null, null);
+  }
+
+  private static final class PersistentSessionStartupException extends RuntimeException {
+    PersistentSessionStartupException(IOException cause) {
+      super("创建持久会话失败", cause);
+    }
+  }
+
+  private static final class SessionDeletingException extends IllegalArgumentException {
+    SessionDeletingException(String ref) {
+      super("session 正在删除 " + ref);
+    }
+
+    SessionDeletingException(String ref, IOException cause) {
+      super("session 正在删除 " + ref, cause);
+    }
+  }
+
+  private static final class SessionDeletingIOException extends IOException {
+    SessionDeletingIOException(String ref) {
+      super("session 正在删除 " + ref);
+    }
   }
 
   private static final class LiveTurn {

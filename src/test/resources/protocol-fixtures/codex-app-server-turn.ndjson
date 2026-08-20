@@ -1,0 +1,11 @@
+{"method":"thread/started","params":{"thread":{"id":"thread-app-1"}}}
+{"method":"item/started","params":{"thread":{"id":"thread-app-1"},"turn":{"id":"turn-app-1"},"startedAtMs":1,"item":{"id":"reasoning-1","type":"reasoning","summary":[],"content":[]}}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread-app-1","turnId":"turn-app-1","itemId":"reasoning-1","summaryIndex":0,"delta":"Inspecting the parser"}}
+{"method":"item/started","params":{"thread":{"id":"thread-app-1"},"turn":{"id":"turn-app-1"},"startedAtMs":2,"item":{"id":"command-1","type":"commandExecution","command":"rg -n ChatDisplayParser src","cwd":"/workspace","status":"inProgress","commandActions":[]}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread-app-1","turnId":"turn-app-1","itemId":"command-1","delta":"src/main/java/com/loopaide/workers/ChatDisplayParser.java:1"}}
+{"method":"item/completed","params":{"threadId":"thread-app-1","turnId":"turn-app-1","item":{"id":"command-1","type":"commandExecution","command":"rg -n ChatDisplayParser src","cwd":"/workspace","status":"completed","commandActions":[],"aggregatedOutput":"src/main/java/com/loopaide/workers/ChatDisplayParser.java:1","exitCode":0}}}
+{"method":"turn/plan/updated","params":{"threadId":"thread-app-1","turnId":"turn-app-1","explanation":"Render the protocol","plan":[{"step":"Parse notifications","status":"completed"},{"step":"Replay the fixture","status":"inProgress"}]}}
+{"method":"item/started","params":{"thread":{"id":"thread-app-1"},"turn":{"id":"turn-app-1"},"startedAtMs":3,"item":{"id":"message-1","type":"agentMessage","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-app-1","turnId":"turn-app-1","itemId":"message-1","delta":"Protocol rendering is ready."}}
+{"method":"item/completed","params":{"threadId":"thread-app-1","turnId":"turn-app-1","item":{"id":"message-1","type":"agentMessage","text":"Protocol rendering is ready."}}}
+{"method":"turn/completed","params":{"threadId":"thread-app-1","turnId":"turn-app-1"}}

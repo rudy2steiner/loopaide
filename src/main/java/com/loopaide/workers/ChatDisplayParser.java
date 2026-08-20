@@ -132,12 +132,21 @@ public final class ChatDisplayParser {
   }
 
   private static Optional<ChatDisplayEvent> parse(JsonNode node) {
+    String method = node.path("method").asText("");
+    if (!method.isBlank()) {
+      return codexAppServer(node, method);
+    }
     String type = node.path("type").asText("");
     if ("stream_event".equals(type)) {
       return streamEvent(node.path("event"));
     }
     if ("system".equals(type)) {
       String subtype = node.path("subtype").asText("");
+      if ("task_started".equals(subtype)
+          || "task_progress".equals(subtype)
+          || "task_notification".equals(subtype)) {
+        return qoderTaskEvent(node, subtype);
+      }
       if ("init".equals(subtype)) {
         return Optional.of(new ChatDisplayEvent("activity", null, null, null, null, "Starting agent…"));
       }
@@ -172,6 +181,178 @@ public final class ChatDisplayParser {
       return interactionQuery(node);
     }
     return Optional.empty();
+  }
+
+  private static Optional<ChatDisplayEvent> qoderTaskEvent(JsonNode node, String subtype) {
+    String taskId = Json.field(node, "task_id");
+    String callId = Json.field(node, "tool_use_id");
+    if (callId == null || callId.isBlank()) {
+      callId = taskId;
+    }
+    String description = Json.field(node, "description");
+    String lastTool = Json.field(node, "last_tool_name");
+    String text = description;
+    if (text == null || text.isBlank()) {
+      text = lastTool;
+    }
+    String type = switch (subtype) {
+      case "task_started" -> "agent.started";
+      case "task_notification" -> "agent.completed";
+      default -> "agent.progress";
+    };
+    Map<String, Object> extra = new LinkedHashMap<>();
+    if (taskId != null && !taskId.isBlank()) extra.put("taskId", taskId);
+    String subagentType = Json.field(node, "subagent_type");
+    if (subagentType != null && !subagentType.isBlank()) extra.put("subagentType", subagentType);
+    if (lastTool != null && !lastTool.isBlank()) extra.put("lastToolName", lastTool);
+    String parent = Json.field(node, "parent_tool_use_id");
+    if (parent != null && !parent.isBlank()) extra.put("parentToolUseId", parent);
+    String status = Json.field(node, "status");
+    if (status != null && !status.isBlank()) extra.put("status", status);
+    return Optional.of(new ChatDisplayEvent(type, callId, "Agent", null, null, text, extra));
+  }
+
+  /** Maps native Codex app-server notifications without translating them into exec envelopes. */
+  private static Optional<ChatDisplayEvent> codexAppServer(JsonNode node, String method) {
+    JsonNode params = node.path("params");
+    if (!params.isObject()) {
+      return Optional.empty();
+    }
+    return switch (method) {
+      case "item/started" -> codexAppServerItem(params.path("item"), false);
+      case "item/completed" -> codexAppServerItem(params.path("item"), true);
+      case "item/agentMessage/delta" -> codexAppServerDelta("assistant", params);
+      case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta" ->
+          codexAppServerDelta("thinking", params);
+      case "item/commandExecution/outputDelta" ->
+          codexAppServerToolDelta(params, "Bash");
+      case "item/fileChange/outputDelta" -> codexAppServerToolDelta(params, "Edit");
+      case "item/plan/delta" -> codexAppServerToolDelta(params, "Plan");
+      case "turn/plan/updated" -> codexAppServerPlan(params);
+      case "error", "turn/failed" -> codexAppServerError(params);
+      default -> Optional.empty();
+    };
+  }
+
+  private static Optional<ChatDisplayEvent> codexAppServerError(JsonNode params) {
+    String text = firstText(params.path("error"), "message");
+    if (text == null || text.isBlank()) {
+      text = firstText(params.path("turn").path("error"), "message");
+    }
+    if (text == null || text.isBlank()) {
+      text = firstText(params, "message", "text", "result");
+    }
+    if (text == null || text.isBlank()) {
+      return Optional.empty();
+    }
+    String turnId = firstText(params, "turnId");
+    if (turnId == null || turnId.isBlank()) {
+      turnId = firstText(params.path("turn"), "id");
+    }
+    String callId = turnId == null || turnId.isBlank() ? "codex-error" : turnId + ":error";
+    return Optional.of(new ChatDisplayEvent("tool.completed", callId, "Error", null, null, text));
+  }
+
+  private static Optional<ChatDisplayEvent> codexAppServerDelta(String type, JsonNode params) {
+    String itemId = Json.field(params, "itemId");
+    String delta = Json.text(params.get("delta"));
+    if (itemId == null || delta == null || delta.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(new ChatDisplayEvent(type, itemId, null, null, null, delta));
+  }
+
+  private static Optional<ChatDisplayEvent> codexAppServerToolDelta(JsonNode params, String tool) {
+    String itemId = Json.field(params, "itemId");
+    String delta = Json.text(params.get("delta"));
+    if (itemId == null || delta == null || delta.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(new ChatDisplayEvent("tool.started", itemId, tool, null, null, clip(delta)));
+  }
+
+  private static Optional<ChatDisplayEvent> codexAppServerPlan(JsonNode params) {
+    String turnId = Json.field(params, "turnId");
+    JsonNode plan = params.path("plan");
+    if (turnId == null || !plan.isArray() || plan.isEmpty()) {
+      return Optional.empty();
+    }
+    List<String> steps = new ArrayList<>();
+    for (JsonNode step : plan) {
+      String text = firstText(step, "step");
+      if (text == null) {
+        continue;
+      }
+      String marker = switch (step.path("status").asText("")) {
+        case "completed" -> "✓ ";
+        case "inProgress" -> "→ ";
+        default -> "○ ";
+      };
+      steps.add(marker + text);
+    }
+    if (steps.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        new ChatDisplayEvent("tool.started", turnId + ":plan", "Plan", null, null, clip(String.join(" · ", steps))));
+  }
+
+  private static Optional<ChatDisplayEvent> codexAppServerItem(JsonNode item, boolean completed) {
+    if (!item.isObject()) {
+      return Optional.empty();
+    }
+    String itemType = item.path("type").asText("");
+    String itemId = firstText(item, "id");
+    if ("agentMessage".equals(itemType)) {
+      String text = firstText(item, "text");
+      if (text == null || text.isBlank()) {
+        return Optional.empty();
+      }
+      return Optional.of(
+          new ChatDisplayEvent(
+              "assistant", itemId, null, null, null, text, completed ? Map.of("complete", true) : null));
+    }
+    if ("reasoning".equals(itemType)) {
+      if (completed) {
+        return Optional.of(
+            new ChatDisplayEvent("thinking", itemId, null, null, null, null, Map.of("complete", true)));
+      }
+      return Optional.empty();
+    }
+    if ("commandExecution".equals(itemType) || "mcpToolCall".equals(itemType)) {
+      String command = firstText(item, "command", "tool", "name", "server");
+      String output = firstText(item, "aggregatedOutput", "output", "result");
+      String text = completed && output != null && !output.isBlank() ? clip(output) : command;
+      String tool = "commandExecution".equals(itemType) ? "Bash" : firstText(item, "tool", "name", "server");
+      return Optional.of(
+          new ChatDisplayEvent(completed ? "tool.completed" : "tool.started", itemId, tool, null, null, text));
+    }
+    if ("fileChange".equals(itemType)) {
+      String path = codexAppServerFilePath(item);
+      String text = firstText(item, "description", "text");
+      return Optional.of(
+          new ChatDisplayEvent(completed ? "tool.completed" : "tool.started", itemId, "Edit", path, null, text));
+    }
+    if ("plan".equals(itemType)) {
+      String text = firstText(item, "text");
+      return text == null || text.isBlank()
+          ? Optional.empty()
+          : Optional.of(
+              new ChatDisplayEvent(completed ? "tool.completed" : "tool.started", itemId, "Plan", null, null, text));
+    }
+    return Optional.empty();
+  }
+
+  private static String codexAppServerFilePath(JsonNode item) {
+    String direct = firstText(item, "path", "filePath");
+    if (direct != null) {
+      return direct;
+    }
+    JsonNode changes = item.path("changes");
+    if (!changes.isArray() || changes.isEmpty()) {
+      return null;
+    }
+    return firstText(changes.get(0), "path", "filePath");
   }
 
   /** Maps Codex exec --json item lifecycle events onto the shared display model. */
@@ -230,6 +411,11 @@ public final class ChatDisplayParser {
         String path = qoderPath(input);
         String text = qoderToolDescription(name, input);
         Map<String, Object> extra = qoderToolExtra(name, input);
+        String parentToolUseId = Json.field(node, "parent_tool_use_id");
+        if (parentToolUseId != null && !parentToolUseId.isBlank()) {
+          extra = new LinkedHashMap<>(extra);
+          extra.put("parentToolUseId", parentToolUseId);
+        }
         chosen = new ChatDisplayEvent("tool.started", id, name, path, null, text, extra);
       } else if ("text".equals(blockType)) {
         String text = Json.field(block, "text");
